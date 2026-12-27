@@ -1,13 +1,14 @@
 // What every shader of the scene needs to know about the current frame. Added to the
 // end of the other shader files when they are compiled.
 
-// Must match `FrameUniform` in renderer.rs. Only xyz is used of each vec4f; they
-// are vec4f because that is how a vec3f would be padded anyway.
+// Must match `FrameUniform` in renderer.rs. Mostly only xyz is used of each
+// vec4f; they are vec4f because that is how a vec3f would be padded anyway.
 struct Frame {
     view_projection: mat4x4f,
     inverse_view_projection: mat4x4f,
     camera_position: vec4f,
-    // Direction from the scene to the light.
+    // Direction from the scene to the light. w says how large the sun is: the radius of its disk
+    // if it was 1 m away.
     to_light: vec4f,
     light_color: vec4f,
     // Ambient light from above and below.
@@ -15,8 +16,17 @@ struct Frame {
     ground_color: vec4f,
     // World space to the shadow map. See `sun_projection` in shadow.rs.
     sun_projection: mat4x4f,
+    // `view_projection` of the previous frame. All 0 if nothing is known about that one.
+    previous_view_projection: mat4x4f,
     // Seconds since the start.
     time: f32,
+    // The same for the previous frame.
+    previous_time: f32,
+    // Where the shadows come from. 0 is the shadow map. 1 is one ray for each pixel, and 2 is one
+    // for every 2x2 pixels (see sunlight.wgsl).
+    ray_spacing: u32,
+    // Goes up by 1 with each frame. For changing the random numbers.
+    number: u32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

@@ -75,14 +75,32 @@ Some tests run on the real GPU, so they need one.
 | --- | --- |
 | FPS, Frame time | From one frame to the next, *including* waiting for the screen |
 | GPU culling | How long the GPU took to find the blades of grass that are in view |
-| GPU shadows | How long the GPU took to draw the shadow map |
+| GPU shadows | How long the GPU took to draw the shadow map. 0 if the shadows come from rays |
+| GPU prepass | How long the GPU took to find the depth and direction of each pixel. 0 unless a view needs it |
 | GPU scene | How long the GPU worked on the model, grass, soil and anti-aliasing |
-| GPU rays | How long the GPU traced rays. 0 while ray tracing is off |
+| GPU rays | How long the GPU traced rays. 0 while nothing needs them |
 | GPU overlay | How long the GPU worked on the overlay itself |
-| Blades drawn | How many blades were left after culling and thinning out. All of them with ray tracing |
+| Blades drawn | How many blades were left after culling and thinning out. All of them in the ray traced view |
 
-The **Ray tracing** switch shows what the ray tracer sees. It looks almost the
-same as the normal view, but the shadow of the model is exact, and the grass has none yet.
+The **View** menu decides what you see:
+
+- **Normal**: the scene, drawn triangle by triangle.
+- **Ray traced**: what the ray tracer sees. It looks almost the same, but all shadows are exact,
+  as if the sun was a tiny point. This is slow, and meant for checking the normal view.
+- **Depth**: how far away everything is. White is right in front of the camera, and it gets
+  half as bright for every meter. The sky is black.
+- **Surface directions**: which way everything faces. More red means towards x, more green
+  up, and more blue towards z. So the soil is green.
+
+The **Shadows** menu is for the normal view:
+
+- **Shadow map**: fast, with soft edges, but thin shadows get blurred or lost.
+- **Rays, half resolution**: one ray for every 2x2 pixels finds out whether the sun can be seen
+  from there. The rays of several frames are averaged, which makes the shadows sharp where they
+  touch what casts them, and softer farther away. While you turn the camera they get a little
+  blurry.
+- **Rays, full resolution**: one ray for each pixel. More than twice as slow, and hardly better
+  unless something moves.
 
 To see how much room is left, compare the GPU rows with the time one frame may take:
 6.9 ms on a 144 Hz screen, 16.7 ms at 60 Hz. When they get close to it, the FPS drops.
@@ -123,6 +141,7 @@ for every blade and sends that list to the GPU once. It never changes after that
 4. `shadow.rs` records the **shadow pass**. It draws the model and the grass into the
    shadow map. Each pixel of the map belongs to one spot on the ground, and stores how far
    the sunlight gets on its way there. The blades move, so this happens every frame.
+   With shadows from rays, two other passes replace this one, see below.
 5. `renderer.rs` records the **scene pass**:
    - The color image is cleared to blue, and the depth buffer to "infinitely far". Both
      have 4 samples per pixel, for anti-aliasing.
@@ -147,7 +166,25 @@ for every blade and sends that list to the GPU once. It never changes after that
    pass. They arrive a few frames later, so nothing has to wait.
 8. The image is shown, and the next frame is requested.
 
-With **ray tracing** switched on, `ray_tracer.rs` replaces steps 3 to 5:
+With **shadows from rays**, these passes replace step 4:
+
+- `prepass.rs` records the **prepass**. It draws the scene without light, and stores only the
+  depth, which way the surface faces, how far it has moved since the previous frame, and whether
+  it is grass, soil or a mesh.
+- `sun_rays.rs` records the **ray pass**. Its first shaders bend the blades and fit the tree of
+  boxes to them, as in the ray traced view below. Then `sun_rays.wgsl` calculates where the
+  surface in a pixel is, and sends a ray from there to a random spot on the sun. `trace.wgsl`
+  stops at the first thing in the way. It doesn't matter what that is, or whether something else
+  is closer.
+- The last shader of the ray pass is `sun_average.wgsl`. For each pixel, it finds out where its
+  surface was in the previous frame, takes the average from there, and adds the new ray.
+- In the scene pass, model, grass and soil read the result (`sunlight.wgsl`) instead of asking
+  the shadow map.
+
+The views **Depth** and **Surface directions** replace steps 4 and 5. They need the prepass as
+well, and `debug_view.rs` shows what it has stored.
+
+In the **ray traced** view, `ray_tracer.rs` replaces steps 3 to 5:
 
 - A compute shader (`ray_tracer.wgsl`) sends one ray from the camera through the middle of
   each pixel. `trace.wgsl` finds the closest triangle it hits, with the help of the tree of
@@ -177,6 +214,33 @@ With **ray tracing** switched on, `ray_tracer.rs` replaces steps 3 to 5:
   as sRGB; roughness, metallic and normal maps are plain numbers.
 - **Reversed depth.** 1 is near and 0 is infinitely far. With floating-point depth this
   stays precise at a distance, which will matter for big scenes.
+- **A prepass with one sample.** The scene has 4 samples per pixel, but averaging their depth
+  would be wrong at every edge: halfway between a blade and the soil is nothing. Also, the
+  scene is lit while it is drawn. Shadow rays have to be finished by then, so they can't wait
+  for the depth of the scene itself. Drawing everything twice sounds slow, but without light it
+  takes only about 1.1 ms on a Radeon 780M at 1920 x 1080. The scene takes 5 to 6 ms.
+- **One ray is enough.** It only says yes or no, but the average of many rays to different spots
+  on the sun is a soft shadow. At half resolution, the 4 pixels of a square take turns, so after
+  4 frames each one has had its own ray. Until then it borrows from its neighbors, which count
+  much less. The sun has its real size (`SUN_RADIUS` in `renderer.rs`), so the soft edges are
+  only about 1 mm wide for grass.
+- **Averages that follow.** Old light is only useful for the same spot on the same surface. The
+  soil and the model stand still, so only the camera matters. For grass, the prepass bends each
+  blade twice: for now, and for the previous frame. If the depth there is a different one, the
+  spot was hidden, and the average starts again.
+- **Forgetting on purpose.** Shadows move over surfaces that don't, and there is no way to follow
+  them. So the average never counts for more than 8 rays, and old light fades quickly. Between
+  two pixels it counts even less: mixing them blurs a little, which would add up.
+- **Each surface picks its pixel.** At an edge, a pixel shows several surfaces, but the average
+  is only about the one in the middle. If the others used it as well, there would be bright and
+  dark dots along all blades. So the scene pass compares the depth, and looks at the pixels
+  around it if it doesn't fit.
+- **Blades don't shade themselves.** A ray that starts on a blade would often hit that same
+  blade, because of rounding errors, or because distant blades have a simpler shape than those
+  in the tree. So when a ray hits a blade, `is_on_blade` checks whether it started there. That
+  is rare, so it costs little.
+- **Positions from depth.** The prepass doesn't store where things are. The place of a pixel and
+  its depth are enough to calculate it (`surface.wgsl`), and reading less memory is faster.
 - **Wind without memory.** The shader works out each blade from the time alone. Gusts are
   a map of smooth random values that slides over the lawn. A blade is part of a circle,
   so bending it never makes it longer.
@@ -210,7 +274,7 @@ With **ray tracing** switched on, `ray_tracer.rs` replaces steps 3 to 5:
   the time, but building it takes about 0.2 s, far too long for every frame. So it is decided
   only once which blades share a box, for a normal wind. The blades stay on their roots, so
   neighbors stay neighbors. In every frame, the GPU only makes each box as small as possible.
-  That takes 1 ms, but saves 5 to 9 ms compared with boxes large enough for any wind.
+  That takes less than 1 ms, but saves 5 to 9 ms compared with boxes large enough for any wind.
 - **Moving the ray, not the mesh.** Each mesh has one tree, however often it appears. For
   each copy, the ray is moved into the space of the mesh, which takes two multiplications
   with a matrix.
@@ -236,8 +300,50 @@ With **ray tracing** switched on, `ray_tracer.rs` replaces steps 3 to 5:
   still has to look at. It stores only their numbers. With the distances it was more than the
   fast memory of an AMD Radeon 780M can hold, and the desktop version took two to four times
   as long.
+- **No stack for shadow rays.** A ray to the sun can stop at the first thing it hits, so the
+  order of the boxes doesn't matter. Then it needs no list at all: each box knows which one comes
+  after it (`Node::next` in `bvh.rs`). On a Radeon 780M that made the ray pass 30 to 40%
+  faster, with exactly the same shadows.
 - **Fading detail.** Detail smaller than a pixel flickers. So the soil fades it to its
   average, and distant blades are lit more like one surface.
+
+### Shadow map or rays?
+
+GPU times in milliseconds at 1920 x 1080, for the view at the start. "Total" is the sum of all
+passes, including culling and the overlay.
+
+| GPU | Shadows | Shadow map | Prepass | Rays | Scene | Total |
+|---|---|---|---|---|---|---|
+| Radeon 780M, desktop | Shadow map | 0.15 | - | - | 5.1 | **5.3** |
+| | Rays, half resolution | - | 1.1 | 4.1 | 5.8 | **11.0** |
+| | Rays, full resolution | - | 1.1 | 9.5 | 5.6 | **16.2** |
+| Radeon 780M, Chrome | Shadow map | 0.15 | - | - | 3.2 | **3.4** |
+| | Rays, half resolution | - | 1.1 | 4.6 | 3.9 | **9.6** |
+| | Rays, full resolution | - | 1.1 | 9.0 | 3.9 | **14.0** |
+| RTX 5060 Laptop, desktop | Shadow map | 0.07 | - | - | 0.6 | **0.7** |
+| | Rays, half resolution | - | 0.2 | 1.4 | 0.6 | **2.2** |
+| | Rays, full resolution | - | 0.2 | 3.7 | 0.6 | **4.5** |
+
+The desktop version used Vulkan. Chrome needs about 2 ms more per frame for itself: it got 144
+FPS (the limit of the screen), 89 and 62 on the Radeon.
+
+The distance matters as well. These are the totals for the desktop version on the Radeon 780M:
+
+| Shadows | Close | Start | Far away |
+|---|---|---|---|
+| Shadow map | 4.3 | 5.3 | 5.5 |
+| Rays, half resolution | 8.1 | 11.0 | 11.1 |
+| Rays, full resolution | 11.2 | 16.2 | 17.5 |
+
+60 FPS leave 16.7 ms per frame. So on the Radeon 780M, half resolution stays well below that at
+every distance. Full resolution just makes it at the start, and is slightly too slow far away.
+
+- The **shadow map** is by far the fastest, and never noisy. But thin shadows of blades get
+  lost or blurry, and the edges are not as soft or sharp as they would really be.
+- **Rays** show the shadow of every blade, sharp where it touches the ground and softer farther
+  away. The price is a little noise and blur where shadows move quickly.
+- **Half resolution** looks almost the same as full resolution, for about half the time in the
+  ray pass. It has a quarter of the rays, so moving shadows are a little noisier.
 
 ## Files
 
@@ -251,15 +357,18 @@ With **ray tracing** switched on, `ray_tracer.rs` replaces steps 3 to 5:
 | `src/model.rs` | The loaded model, before it is on the GPU |
 | `src/bvh.rs` | Sorts triangles, or anything else, into a tree of boxes, for tracing rays |
 | `src/grass_tree.rs` | Sorts the blades into a tree of boxes |
-| `src/bent_grass.rs`, `bent_grass.wgsl` | Bends the blades for the ray tracer and fits the boxes to them, once per frame |
+| `src/bent_grass.rs`, `bent_grass.wgsl` | Bends the blades for all rays and fits the boxes to them, once per frame |
+| `src/ray_scene.rs`, `trace.wgsl` | Everything a ray can hit, and finding out what it hits |
 | `src/ray_tracer.rs`, `ray_tracer.wgsl`, `show_image.wgsl` | Draws the scene by tracing rays |
-| `src/trace.wgsl` | Finds what a ray hits |
+| `src/sun_rays.rs`, `sun_rays.wgsl`, `sun_average.wgsl`, `sunlight.wgsl` | Ray traced shadows for the normal view |
 | `src/texture.rs`, `mipmap.wgsl` | Texture upload and mipmaps |
 | `src/renderer.rs`, `mesh.wgsl` | Draws the frame, and the model in it |
 | `src/grass.rs`, `grass.wgsl` | The blades, and how the normal view draws them |
 | `src/grass_culling.rs`, `grass_culling.wgsl` | Finds the blades in view, and simplifies distant ones |
 | `src/ground.rs`, `ground.wgsl` | The soil |
 | `src/shadow.rs`, `shadow.wgsl` | Draws the shadow map |
+| `src/prepass.rs`, `surface.wgsl` | Finds the depth, direction, movement and kind of surface in each pixel |
+| `src/debug_view.rs`, `debug_view.wgsl` | Shows what the prepass has found |
 | `src/pipeline.rs` | Settings shared by everything in the scene |
 | `src/blade.wgsl`, `frame.wgsl`, `lighting.wgsl`, `noise.wgsl`, `pbr.wgsl`, `soil.wgsl` | Shader code used by several shaders |
 | `src/gpu_timer.rs` | Measures the GPU |
@@ -277,12 +386,13 @@ the direction, `src/grass_tree.rs` needs the new one too, for the tests and for 
 - No transparency, animation or skinning yet.
 - Shadows only block the sun. The light from the sky doesn't know about them, so shadows on
   metal are faint: except for highlights, metal mostly shows its surroundings.
-- In the normal view, shadows of details smaller than about 3 mm get lost.
+- With the shadow map, shadows of details smaller than about 3 mm get lost.
 - The shadow map assumes flat ground at height 0, and that the camera circles the middle of
   the lawn. A larger model would need a larger `MIDDLE` in `src/frame.wgsl`.
-- In the ray traced view, grass doesn't cast shadows yet, and distant grass is not simplified.
+- In the ray traced view, distant grass is not simplified.
   Things thinner than a pixel can get gaps, because the first rays may miss them.
-- Ray tracing the grass is slow: 22 to 32 FPS on a Radeon 780M in a browser at 1920 x 1080.
+- Rays are slow, see "Shadow map or rays?". An image of the ray traced view takes about 80 ms on
+  a Radeon 780M at 1920 x 1080.
 - The ray tracer shows nothing until the model is loaded. It tries the copies of a mesh one by
   one, which would be slow with thousands of them.
 - Culling only skips blades outside the view, not those hidden behind others. Many thin

@@ -11,12 +11,13 @@ use crate::readback::Readback;
 pub enum Pass {
     Culling,
     Shadows,
+    Prepass,
     Rays,
     Scene,
     Overlay,
 }
 
-pub const PASSES: usize = 5;
+pub const PASSES: usize = 6;
 /// A start and an end for each pass, 8 bytes each.
 const TIMESTAMPS: u32 = PASSES as u32 * 2;
 const BYTES: wgpu::BufferAddress = TIMESTAMPS as wgpu::BufferAddress * 8;
@@ -134,10 +135,11 @@ mod tests {
     fn ticks_become_milliseconds() {
         // One tick is 0.5 ms here.
         assert_eq!(
-            pass_times(&[1, 1, 2, 3, 10, 14, 20, 21, 30, 33], 0.5),
-            Some([0.0, 0.5, 2.0, 0.5, 1.5])
+            pass_times(&[1, 1, 2, 3, 10, 14, 20, 21, 30, 33, 40, 45], 0.5),
+            Some([0.0, 0.5, 2.0, 0.5, 1.5, 2.5])
         );
-        assert_eq!(pass_times(&[1, 1, 2, 3, 14, 10, 20, 21, 30, 33], 0.5), None);
+        let backwards = [1, 1, 2, 3, 14, 10, 20, 21, 30, 33, 40, 45];
+        assert_eq!(pass_times(&backwards, 0.5), None);
     }
 
     /// Measures a pass with lots of work and an empty one on the real GPU.
@@ -202,10 +204,12 @@ mod tests {
             .create_view(&Default::default());
 
         const FRAMES: u32 = 20;
+        let mut frames = Vec::new();
         let start = Instant::now();
         for _ in 0..FRAMES {
             let mut encoder = device.create_command_encoder(&Default::default());
             timer.skip(&mut encoder, Pass::Culling);
+            timer.skip(&mut encoder, Pass::Prepass);
             timer.skip(&mut encoder, Pass::Rays);
             for (pass, copies) in [(Pass::Shadows, 0), (Pass::Scene, 10), (Pass::Overlay, 0)] {
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -224,15 +228,28 @@ mod tests {
             queue.submit([encoder.finish()]);
             timer.end_frame(&device, &queue);
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            frames.extend(timer.take_average());
         }
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
         // The result of the last frame has not been collected yet.
-        assert_eq!(timer.count, FRAMES - 1);
-        let [compute, _, _, busy, empty] = timer.take_average().unwrap();
-        println!("compute {compute:.3} ms, busy {busy:.3} ms, empty {empty:.3} ms");
+        assert_eq!(frames.len() as u32, FRAMES - 1);
+        let total: f64 = frames.iter().flatten().sum();
+        assert!(total <= elapsed, "{total} of {elapsed} ms");
+        // Other tests use the GPU at the same time, which can make any pass look slow. So
+        // compare the fastest ones.
+        let fastest = |pass: Pass| {
+            let times = frames.iter().map(|times| times[pass as usize]);
+            times.fold(f64::INFINITY, f64::min)
+        };
+        let (busy, empty) = (fastest(Pass::Scene), fastest(Pass::Overlay));
+        println!("busy {busy:.3} ms, empty {empty:.3} ms");
         assert!(busy > empty * 2.0, "busy {busy} ms, empty {empty} ms");
-        assert!((compute + busy + empty) * f64::from(FRAMES - 1) <= elapsed);
+
+        // The average of several frames.
+        timer.sums = [6.0; PASSES];
+        timer.count = 3;
+        assert_eq!(timer.take_average(), Some([2.0; PASSES]));
         assert!(timer.take_average().is_none());
     }
 }

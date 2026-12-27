@@ -53,7 +53,7 @@ fn find_levels(nodes: &[Node]) -> Vec<Range<u32>> {
     let mut level = 0..nodes.len().min(1);
     while !level.is_empty() {
         let inside = &nodes[level.clone()];
-        let divided = inside.iter().filter(|node| node.item_count == 0).count();
+        let divided = inside.iter().filter(|node| node.item_count() == 0).count();
         levels.push(level.start as u32..level.end as u32);
         level = level.end..level.end + 2 * divided;
     }

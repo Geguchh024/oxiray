@@ -1,6 +1,6 @@
 // Sends rays through every pixel, and lights what they hit. First one per pixel (`main`),
-// then more where there is an edge (`find_edges` and `smooth_edges`). Works together with trace.wgsl,
-// lighting.wgsl, soil.wgsl, blade.wgsl, noise.wgsl, frame.wgsl and pbr.wgsl.
+// then more where there is an edge (`find_edges` and `smooth_edges`). Works together with
+// trace.wgsl, lighting.wgsl, soil.wgsl, blade.wgsl, noise.wgsl, frame.wgsl and pbr.wgsl.
 
 @group(2) @binding(0) var image: texture_storage_2d<rgba16float, write>;
 // The next three are for `find_edges`, which reads the same image.
@@ -208,7 +208,7 @@ fn light_grass(hit: Hit, origin: vec3f, direction: vec3f) -> vec3f {
     spot.outward = right * crossing.across;
     spot.along = crossing.along;
     spot.color = blade_color(blade.root, blade.tint, crossing.along);
-    let blocked = is_blocked(spot.position, frame.to_light.xyz);
+    let blocked = is_blocked(spot.position, frame.to_light.xyz, ON_BLADE);
     return light_blade(spot, select(1.0, 0.0, blocked));
 }
 

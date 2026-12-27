@@ -5,14 +5,18 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     camera::OrbitCamera,
+    debug_view::DebugView,
     gpu::{Frame, Gpu},
     gpu_timer::{GpuTimer, Pass},
     grass::{BLADE_COUNT, Grass, scatter_blades},
     ground::Ground,
     model::{Material, MaterialFactors, Mesh, Model, TextureKind, Vertex},
     pipeline::{DEPTH_FORMAT, SAMPLES, ScenePipeline},
+    prepass::Prepass,
+    ray_scene::RayScene,
     ray_tracer::RayTracer,
     shadow::{self, ShadowMap},
+    sun_rays::SunRays,
     texture::{ModelTextures, TextureLoader, solid_texture},
 };
 
@@ -27,12 +31,82 @@ pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 
 /// Where the sun is, seen from the scene.
 const TO_LIGHT: Vec3 = Vec3::new(0.5, 1.0, 0.8);
+/// How large the sun looks: the radius of its disk if it was 1 m away. This is the real size. Larger
+/// makes shadows from rays softer. The shadow map ignores it.
+pub const SUN_RADIUS: f32 = 0.00465;
 /// Linear RGB. A white, matte surface facing the light reflects 1/pi of it, so a
 /// value of pi would make that surface exactly white.
 const LIGHT_COLOR: Vec3 = Vec3::new(3.0, 2.9, 2.7);
 /// Light from the surroundings: bluish from above, brownish from below.
 const SKY_COLOR: Vec3 = Vec3::new(0.45, 0.55, 0.7);
 const GROUND_COLOR: Vec3 = Vec3::new(0.12, 0.1, 0.08);
+
+/// What to show on the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The normal way of drawing: triangle by triangle.
+    Scene,
+    /// What the ray tracer sees.
+    RayTraced,
+    /// How far away everything is, from the prepass.
+    Depth,
+    /// Which way everything faces, from the prepass.
+    Normals,
+}
+
+impl View {
+    pub const ALL: [View; 4] = [View::Scene, View::RayTraced, View::Depth, View::Normals];
+
+    /// For the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Scene => "Normal",
+            View::RayTraced => "Ray traced",
+            View::Depth => "Depth",
+            View::Normals => "Surface directions",
+        }
+    }
+}
+
+/// Where the shadows in the normal view come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shadows {
+    /// An image of the scene from the direction of the sun.
+    Map,
+    /// One ray to the sun for every 2x2 pixels.
+    HalfRays,
+    /// One ray to the sun for each pixel.
+    FullRays,
+}
+
+impl Shadows {
+    pub const ALL: [Shadows; 3] = [Shadows::Map, Shadows::HalfRays, Shadows::FullRays];
+
+    /// For the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            Shadows::Map => "Shadow map",
+            Shadows::HalfRays => "Rays, half resolution",
+            Shadows::FullRays => "Rays, full resolution",
+        }
+    }
+
+    /// How many pixels the rays are apart. 0 if there are none.
+    fn ray_spacing(self) -> u32 {
+        match self {
+            Shadows::Map => 0,
+            Shadows::HalfRays => 2,
+            Shadows::FullRays => 1,
+        }
+    }
+}
+
+/// What the user can choose.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub view: View,
+    pub shadows: Shadows,
+}
 
 /// Data shared by everything in a frame. Must match `Frame` in frame.wgsl, where the
 /// `Vec4`s are explained.
@@ -47,10 +121,15 @@ pub struct FrameUniform {
     pub sky_color: Vec4,
     pub ground_color: Vec4,
     pub sun_projection: Mat4,
+    pub previous_view_projection: Mat4,
     /// Seconds since the start.
     pub time: f32,
-    /// WGSL rounds the size of a struct with a matrix up to a multiple of 16.
-    pub padding: [f32; 3],
+    pub previous_time: f32,
+    /// See `Shadows::ray_spacing`.
+    pub ray_spacing: u32,
+    /// Counts the frames. WGSL rounds the size of a struct with a matrix up to a multiple of 16,
+    /// so after adding something here, fill it up.
+    pub number: u32,
 }
 
 /// Data for one copy of a mesh. Drawing 100,000 copies takes one draw call with
@@ -104,9 +183,17 @@ pub struct Renderer {
     flat_normal: wgpu::Texture,
     ground: Ground,
     grass: Grass,
+    prepass: Prepass,
+    debug_view: DebugView,
+    ray_scene: RayScene,
     ray_tracer: RayTracer,
-    /// Whether the last frame was drawn by `ray_tracer`.
-    ray_traced: bool,
+    sun_rays: SunRays,
+    /// What the last frame showed.
+    view: View,
+    /// `view_projection` and `time` of the last frame, if it had shadows from rays.
+    previous: Option<(Mat4, f32)>,
+    /// How many frames there have been.
+    frame_number: u32,
     /// Empty until a model has been loaded.
     meshes: Vec<GpuMesh>,
 }
@@ -160,12 +247,23 @@ impl Renderer {
         });
 
         let blades = scatter_blades(BLADE_COUNT);
+        let format = gpu.scene_format();
+        let prepass = Prepass::new(device, &frame_layout);
+        let ray_scene = RayScene::new(device, &frame_layout, &blades);
+        let sun_rays = SunRays::new(device, &frame_layout, &ray_scene, &prepass);
         Self {
-            pipeline: create_pipeline(gpu, &[Some(&frame_layout), Some(&material_layout)]),
+            pipeline: create_pipeline(
+                gpu,
+                &[
+                    Some(&frame_layout),
+                    Some(sun_rays.layout()),
+                    Some(&material_layout),
+                ],
+            ),
             frame_buffer,
             frame_bind_group,
             // Replaced by ones of the right size when the first frame is drawn.
-            color: create_target(device, (1, 1), gpu.scene_format()),
+            color: create_target(device, (1, 1), format),
             depth: create_target(device, (1, 1), DEPTH_FORMAT),
             model_height: 0.0,
             texture_loader: TextureLoader::new(device),
@@ -178,10 +276,24 @@ impl Renderer {
                 [128, 128, 255, 255],
                 TextureKind::Normal,
             ),
-            ground: Ground::new(gpu, &frame_layout),
-            grass: Grass::new(gpu, &frame_layout, &shadow_map, &blades),
-            ray_tracer: RayTracer::new(device, gpu.scene_format(), &frame_layout, &blades),
-            ray_traced: false,
+            ground: Ground::new(device, format, &frame_layout, sun_rays.layout(), &prepass),
+            grass: Grass::new(
+                device,
+                format,
+                &frame_layout,
+                sun_rays.layout(),
+                &shadow_map,
+                &prepass,
+                &blades,
+            ),
+            ray_tracer: RayTracer::new(device, format, &frame_layout, &ray_scene),
+            ray_scene,
+            sun_rays,
+            debug_view: DebugView::new(device, format, &frame_layout, &prepass),
+            prepass,
+            view: View::Scene,
+            previous: None,
+            frame_number: 0,
             shadow_map,
             meshes: Vec::new(),
         }
@@ -203,6 +315,7 @@ impl Renderer {
             .map(|mesh| GpuMesh::upload(&gpu.device, mesh, materials[mesh.material].clone()))
             .collect();
         self.model_height = model.bounds().1.y;
+        self.ray_scene.set_model(&gpu.device, model);
         self.ray_tracer
             .set_model(&gpu.device, model, &textures, &self.sampler);
     }
@@ -256,8 +369,7 @@ impl Renderer {
         })
     }
 
-    /// `time` is in seconds and drives everything that moves by itself. With `ray_tracing`,
-    /// the ray tracer draws the scene.
+    /// `time` is in seconds and drives everything that moves by itself.
     pub fn render(
         &mut self,
         gpu: &Gpu,
@@ -265,21 +377,35 @@ impl Renderer {
         camera: &OrbitCamera,
         time: f32,
         timer: Option<&GpuTimer>,
-        ray_tracing: bool,
+        settings: Settings,
     ) {
+        let view = settings.view;
+        // Until the model is loaded, rays have nothing to hit.
+        let ray_spacing = if self.ray_scene.is_ready() {
+            settings.shadows.ray_spacing()
+        } else {
+            0
+        };
         let (width, height) = frame.size();
         let view_projection = camera.view_projection(width as f32 / height as f32);
+        // Without a previous frame, the matrix is 0, and the shaders ignore old shadows.
+        let (previous_view_projection, previous_time) =
+            self.previous.take().unwrap_or((Mat4::ZERO, time));
+        self.frame_number = self.frame_number.wrapping_add(1);
         let uniform = FrameUniform {
             view_projection,
             inverse_view_projection: view_projection.inverse(),
             camera_position: camera.position().extend(1.0),
-            to_light: TO_LIGHT.normalize().extend(0.0),
+            to_light: TO_LIGHT.normalize().extend(SUN_RADIUS),
             light_color: LIGHT_COLOR.extend(0.0),
             sky_color: SKY_COLOR.extend(0.0),
             ground_color: GROUND_COLOR.extend(0.0),
             sun_projection: shadow::sun_projection(TO_LIGHT.normalize(), self.model_height),
+            previous_view_projection,
             time,
-            padding: [0.0; 3],
+            previous_time,
+            ray_spacing,
+            number: self.frame_number,
         };
         gpu.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -290,19 +416,56 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        let skipped: &[Pass] = if ray_tracing {
-            self.ray_tracer.draw(
-                &gpu.device,
-                &mut encoder,
-                &self.frame_bind_group,
-                &frame.scene_view,
-                frame.size(),
-                timer,
-            );
-            &[Pass::Culling, Pass::Shadows]
-        } else {
-            self.draw_scene(gpu, frame, &mut encoder, timer);
-            &[Pass::Rays]
+        let skipped: &[Pass] = match view {
+            View::Scene => {
+                self.grass.cull(&mut encoder, &self.frame_bind_group, timer);
+                if ray_spacing > 0 {
+                    self.draw_prepass(gpu, frame.size(), &mut encoder, timer);
+                    self.sun_rays.trace(
+                        &gpu.device,
+                        &mut encoder,
+                        &self.frame_bind_group,
+                        &self.ray_scene,
+                        &self.prepass,
+                        ray_spacing,
+                        timer.map(|timer| timer.measure_compute(Pass::Rays)),
+                    );
+                    self.previous = Some((view_projection, time));
+                } else {
+                    self.draw_shadow_map(&mut encoder, timer);
+                }
+                self.draw_scene(gpu, frame, &mut encoder, timer);
+                if ray_spacing > 0 {
+                    &[Pass::Shadows]
+                } else {
+                    &[Pass::Prepass, Pass::Rays]
+                }
+            }
+            View::RayTraced => {
+                self.ray_tracer.draw(
+                    &gpu.device,
+                    &mut encoder,
+                    &self.frame_bind_group,
+                    &self.ray_scene,
+                    &frame.scene_view,
+                    frame.size(),
+                    timer,
+                );
+                &[Pass::Culling, Pass::Shadows, Pass::Prepass]
+            }
+            View::Depth | View::Normals => {
+                self.grass.cull(&mut encoder, &self.frame_bind_group, timer);
+                self.draw_prepass(gpu, frame.size(), &mut encoder, timer);
+                self.debug_view.draw(
+                    &mut encoder,
+                    &self.frame_bind_group,
+                    &self.prepass,
+                    &frame.scene_view,
+                    view == View::Normals,
+                    timer.map(|timer| timer.measure_render(Pass::Scene)),
+                );
+                &[Pass::Shadows, Pass::Rays]
+            }
         };
         if let Some(timer) = timer {
             for &pass in skipped {
@@ -311,13 +474,24 @@ impl Renderer {
         }
         gpu.queue.submit([encoder.finish()]);
 
-        self.ray_traced = ray_tracing;
-        if !ray_tracing {
+        self.view = view;
+        if view != View::RayTraced {
             self.grass.end_frame(gpu);
         }
     }
 
-    /// The normal way of drawing: triangle by triangle.
+    /// Finds out what the sun sees. The blades in view must already be known.
+    fn draw_shadow_map(&self, encoder: &mut wgpu::CommandEncoder, timer: Option<&GpuTimer>) {
+        let timestamps = timer.map(|timer| timer.measure_render(Pass::Shadows));
+        let mut pass = self.shadow_map.begin(encoder, timestamps);
+        for mesh in &self.meshes {
+            mesh.draw(&mut pass);
+        }
+        self.grass.draw_shadows(&mut pass);
+    }
+
+    /// The normal way of drawing: triangle by triangle. The shadows and the blades in view must
+    /// already be known.
     fn draw_scene(
         &mut self,
         gpu: &Gpu,
@@ -335,15 +509,6 @@ impl Renderer {
         let color_view = self.color.create_view(&Default::default());
         let depth_view = self.depth.create_view(&Default::default());
 
-        self.grass.cull(encoder, &self.frame_bind_group, timer);
-        {
-            let timestamps = timer.map(|timer| timer.measure_render(Pass::Shadows));
-            let mut pass = self.shadow_map.begin(encoder, timestamps);
-            for mesh in &self.meshes {
-                mesh.draw(&mut pass);
-            }
-            self.grass.draw_shadows(&mut pass);
-        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -374,8 +539,9 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(1, self.sun_rays.bind_group(), &[]);
             for mesh in &self.meshes {
-                pass.set_bind_group(1, &mesh.material, &[]);
+                pass.set_bind_group(2, &mesh.material, &[]);
                 mesh.draw(&mut pass);
             }
             self.grass.draw(&mut pass);
@@ -384,9 +550,32 @@ impl Renderer {
         } // Dropping the pass ends it, which `encoder.finish()` requires.
     }
 
+    /// Finds out what is in each pixel. The blades in view must already be known.
+    fn draw_prepass(
+        &mut self,
+        gpu: &Gpu,
+        size: (u32, u32),
+        encoder: &mut wgpu::CommandEncoder,
+        timer: Option<&GpuTimer>,
+    ) {
+        let timestamps = timer.map(|timer| timer.measure_render(Pass::Prepass));
+        let mut pass = self.prepass.begin(
+            &gpu.device,
+            encoder,
+            &self.frame_bind_group,
+            size,
+            timestamps,
+        );
+        for mesh in &self.meshes {
+            mesh.draw(&mut pass);
+        }
+        self.grass.draw_prepass(&mut pass);
+        self.ground.draw_prepass(&mut pass);
+    }
+
     /// How many blades of grass were drawn a few frames ago, if known.
     pub fn visible_blades(&self) -> Option<u32> {
-        if self.ray_traced {
+        if self.view == View::RayTraced {
             return Some(BLADE_COUNT as u32); // Any ray can hit any of them.
         }
         self.grass.visible_count
@@ -545,6 +734,8 @@ fn create_pipeline(gpu: &Gpu, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgp
         // to keep the line numbers in its error messages right.
         shader: concat!(
             include_str!("mesh.wgsl"),
+            include_str!("surface.wgsl"),
+            include_str!("sunlight.wgsl"),
             include_str!("lighting.wgsl"),
             include_str!("frame.wgsl"),
             include_str!("pbr.wgsl")
@@ -557,7 +748,7 @@ fn create_pipeline(gpu: &Gpu, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgp
             ..Default::default()
         },
     };
-    pipeline.create(gpu)
+    pipeline.create(&gpu.device, gpu.scene_format())
 }
 
 /// A texture the scene is drawn to, with several samples per pixel.

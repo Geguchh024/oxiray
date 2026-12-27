@@ -1,15 +1,15 @@
-// Draws meshes. lighting.wgsl, frame.wgsl (camera and light) and pbr.wgsl (lighting
-// formulas) are added to the end of this file when it is compiled.
+// Draws meshes. surface.wgsl, sunlight.wgsl, lighting.wgsl, frame.wgsl (camera and light) and
+// pbr.wgsl (lighting formulas) are added to the end of this file when it is compiled.
 
-// Groups are ordered by how often they change: 0 once per frame (in frame.wgsl), 1
-// once per mesh.
-@group(1) @binding(0) var<uniform> material: Material;
-@group(1) @binding(1) var material_sampler: sampler;
-@group(1) @binding(2) var base_color_map: texture_2d<f32>;
-@group(1) @binding(3) var metallic_roughness_map: texture_2d<f32>;
-@group(1) @binding(4) var normal_map: texture_2d<f32>;
-@group(1) @binding(5) var occlusion_map: texture_2d<f32>;
-@group(1) @binding(6) var emissive_map: texture_2d<f32>;
+// Groups are ordered by how often they change: 0 and 1 once per frame (in frame.wgsl and
+// sunlight.wgsl), 2 once per mesh.
+@group(2) @binding(0) var<uniform> material: Material;
+@group(2) @binding(1) var material_sampler: sampler;
+@group(2) @binding(2) var base_color_map: texture_2d<f32>;
+@group(2) @binding(3) var metallic_roughness_map: texture_2d<f32>;
+@group(2) @binding(4) var normal_map: texture_2d<f32>;
+@group(2) @binding(5) var occlusion_map: texture_2d<f32>;
+@group(2) @binding(6) var emissive_map: texture_2d<f32>;
 
 // One per corner. The @location numbers must match renderer.rs.
 struct VertexInput {
@@ -67,6 +67,12 @@ fn normal_matrix(model: mat4x4f) -> mat3x3f {
     return mat3x3f(cross(y, z), cross(z, x), cross(x, y));
 }
 
+// Only stores what kind of surface this is and which way it faces, see prepass.rs.
+@fragment
+fn fs_prepass(in: VertexOutput) -> Found {
+    return encode_surface(normalize(in.world_normal), KIND_MESH, vec3f(0.0));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     var texels: Texels;
@@ -77,7 +83,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     texels.emissive = textureSample(emissive_map, material_sampler, in.uv).rgb;
 
     let spot = Spot(in.world_position, in.world_normal, in.world_tangent);
-    // The shadow map doesn't know the fine detail of the normal map, only the mesh.
-    let sunlight = sunlight_on_surface(in.world_position, normalize(in.world_normal));
-    return vec4f(light_spot(spot, material, texels, sunlight), 1.0);
+    var light: f32;
+    if frame.ray_spacing != 0 {
+        light = sunlight_from_rays(in.clip_position);
+    } else {
+        // The shadow map doesn't know the fine detail of the normal map, only the mesh.
+        light = sunlight_on_surface(in.world_position, normalize(in.world_normal));
+    }
+    return vec4f(light_spot(spot, material, texels, light), 1.0);
 }

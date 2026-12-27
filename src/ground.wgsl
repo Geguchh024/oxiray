@@ -1,5 +1,5 @@
-// Draws the soil. soil.wgsl (its look), frame.wgsl, noise.wgsl and pbr.wgsl are added to
-// the end when it is compiled.
+// Draws the soil. soil.wgsl (its look), surface.wgsl, sunlight.wgsl, frame.wgsl, noise.wgsl and
+// pbr.wgsl are added to the end when it is compiled.
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4f,
@@ -17,10 +17,22 @@ fn vs_main(@builtin(vertex_index) corner: u32) -> VertexOutput {
     return out;
 }
 
+// Only stores that this is soil and which way it faces, see prepass.rs. Its bumps are just
+// painted on.
+@fragment
+fn fs_prepass(in: VertexOutput) -> Found {
+    return encode_surface(vec3f(0.0, 1.0, 0.0), KIND_GROUND, vec3f(0.0));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     let place = in.world_position.xz;
     let pixel = max(length(dpdx(place)), length(dpdy(place)));
-    let sunlight = sunlight(in.world_position);
-    return vec4f(light_soil(in.world_position, pixel, sunlight), 1.0);
+    var light: f32;
+    if frame.ray_spacing != 0 {
+        light = sunlight_from_rays(in.clip_position);
+    } else {
+        light = sunlight(in.world_position);
+    }
+    return vec4f(light_soil(in.world_position, pixel, light), 1.0);
 }

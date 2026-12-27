@@ -28,8 +28,40 @@ pub struct Node {
     /// boxes inside. The second comes right after it.
     pub first: u32,
     pub max: Vec3,
+    /// Two numbers in one, to keep the box small: `item_count` in the lowest 3 bits, and `next` in
+    /// the others.
+    pub count_and_next: u32,
+}
+
+impl Node {
+    /// `next` is where a ray goes on when it is done with this box and everything inside: the
+    /// index of another box, or 0 if there is nothing left. That way it needs no list of the
+    /// boxes that still have to wait.
+    pub fn new(bounds: Bounds, first: u32, item_count: u32, next: u32) -> Self {
+        assert!(item_count < 8 && next < 1 << 29);
+        Self {
+            min: bounds.min,
+            first,
+            max: bounds.max,
+            count_and_next: next << 3 | item_count,
+        }
+    }
+
     /// 0 if there are boxes inside instead of items.
-    pub item_count: u32,
+    pub fn item_count(&self) -> u32 {
+        self.count_and_next & 7
+    }
+
+    pub fn next(&self) -> u32 {
+        self.count_and_next >> 3
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        Bounds {
+            min: self.min,
+            max: self.max,
+        }
+    }
 }
 
 pub struct Bvh {
@@ -73,20 +105,19 @@ pub fn build_tree(boxes: impl Iterator<Item = Bounds>, item_cost: f32) -> (Vec<N
         .collect();
 
     let mut nodes = Vec::new();
-    // Boxes that may still have to be divided, with their depth.
+    // Boxes that may still have to be divided: their index, their depth and their items.
     let mut todo = VecDeque::new();
     if !items.is_empty() {
-        nodes.push(leaf(&items, 0));
-        todo.push_back((0, 1));
+        nodes.push(leaf(&items, 0, 0));
+        todo.push_back((0, 1, 0..items.len()));
     }
-    while let Some((index, depth)) = todo.pop_front() {
+    while let Some((index, depth, range)) = todo.pop_front() {
         let levels_left = MAX_DEPTH - depth;
         if levels_left == 0 {
             continue;
         }
-        let node: Node = nodes[index];
-        let first = node.first as usize;
-        let inside = &mut items[first..first + node.item_count as usize];
+        let first = range.start;
+        let inside = &mut items[range.clone()];
         // Unusual items could make the tree very deep. If it is about to get too deep, cut the
         // list in the middle, which takes the fewest levels.
         let must_halve = inside.len().div_ceil(MAX_LEAF_ITEMS) > 1 << (levels_left - 1);
@@ -99,12 +130,14 @@ pub fn build_tree(boxes: impl Iterator<Item = Bounds>, item_cost: f32) -> (Vec<N
         };
         let (left, right) = inside.split_at(left_count);
         let children = nodes.len();
-        nodes.push(leaf(left, first));
-        nodes.push(leaf(right, first + left_count));
-        nodes[index].first = children as u32;
-        nodes[index].item_count = 0;
-        todo.push_back((children, depth + 1));
-        todo.push_back((children + 1, depth + 1));
+        let node: Node = nodes[index];
+        // After the first box comes the second, and then whatever comes after both.
+        nodes.push(leaf(left, first, children as u32 + 1));
+        nodes.push(leaf(right, first + left_count, node.next()));
+        nodes[index] = Node::new(node.bounds(), children as u32, 0, node.next());
+        let middle = first + left_count;
+        todo.push_back((children, depth + 1, first..middle));
+        todo.push_back((children + 1, depth + 1, middle..range.end));
     }
     (nodes, items.iter().map(|item| item.index).collect())
 }
@@ -116,17 +149,14 @@ struct Item {
     center: Vec3,
 }
 
-/// A box around some items that is not divided (yet).
-fn leaf(items: &[Item], first: usize) -> Node {
+/// A box around some items that is not divided (yet). If there are too many of them, it will be, so
+/// their number doesn't matter.
+fn leaf(items: &[Item], first: usize, next: u32) -> Node {
     let bounds = items
         .iter()
         .fold(Bounds::EMPTY, |bounds, item| bounds.union(item.bounds));
-    Node {
-        min: bounds.min,
-        first: first as u32,
-        max: bounds.max,
-        item_count: items.len() as u32,
-    }
+    let item_count = items.len().min(MAX_LEAF_ITEMS + 1);
+    Node::new(bounds, first as u32, item_count as u32, next)
 }
 
 /// Finds the best way to divide a box in two, and sorts its items accordingly. Returns
@@ -276,8 +306,8 @@ pub mod tests {
             }
             let node = &nodes[index];
             let first = node.first as usize;
-            if node.item_count > 0 {
-                for item in first..first + node.item_count as usize {
+            if node.item_count() > 0 {
+                for item in first..first + node.item_count() as usize {
                     item_tests += 1;
                     if let Some(t) = distance_to_item(item) {
                         closest = closest.min(t);
@@ -405,15 +435,15 @@ pub mod tests {
                 assert!(node.min.cmple(min).all() && node.max.cmpge(max).all());
             };
             let first = node.first as usize;
-            if node.item_count == 0 {
+            if node.item_count() == 0 {
                 for child in [first, first + 1] {
                     contains(nodes[child].min, nodes[child].max);
                     todo.push((child, depth + 1));
                 }
                 continue;
             }
-            assert!(node.item_count as usize <= MAX_LEAF_ITEMS);
-            for item in first..first + node.item_count as usize {
+            assert!(node.item_count() as usize <= MAX_LEAF_ITEMS);
+            for item in first..first + node.item_count() as usize {
                 found[item] += 1;
                 contains(items[item].min, items[item].max);
             }
@@ -421,6 +451,28 @@ pub mod tests {
         assert!(deepest <= MAX_DEPTH);
         assert_eq!(visited, nodes.len());
         assert!(found.iter().all(|&count| count == 1));
+
+        // A ray that hits every box, and one that misses all of those inside of the first two
+        // levels. Both must get to the end, without visiting anything twice.
+        for go_inside in [|_: usize| true, |index| index == 0] {
+            let mut visits = vec![0; nodes.len()];
+            let mut index = 0;
+            while let Some(node) = nodes.get(index) {
+                visits[index] += 1;
+                assert_eq!(visits[index], 1);
+                index = match (node.item_count(), node.next()) {
+                    (0, _) if go_inside(index) => node.first as usize,
+                    (_, 0) => break,
+                    (_, next) => next as usize,
+                };
+            }
+            let expected = if go_inside(1) {
+                nodes.len()
+            } else {
+                nodes.len().min(3)
+            };
+            assert_eq!(visits.iter().sum::<usize>(), expected);
+        }
         deepest
     }
 

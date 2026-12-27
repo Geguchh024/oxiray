@@ -193,7 +193,7 @@ impl ApplicationHandler<UserEvent> for App {
                         &self.camera,
                         time,
                         graphics.timer.as_ref(),
-                        graphics.ui.ray_tracing,
+                        graphics.ui.settings,
                     );
                     graphics.ui.render(
                         &graphics.gpu,

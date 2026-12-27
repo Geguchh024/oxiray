@@ -11,6 +11,7 @@ use crate::{
     gpu_timer::{GpuTimer, Pass},
     grass_culling::Culling,
     pipeline::ScenePipeline,
+    prepass::Prepass,
     readback::Readback,
     shadow::ShadowMap,
 };
@@ -49,6 +50,8 @@ const BLADE_BUFFERS: [Option<wgpu::VertexBufferLayout>; 1] = [Some(wgpu::VertexB
 const SHADER: &str = concat!(
     include_str!("grass.wgsl"),
     include_str!("blade.wgsl"),
+    include_str!("surface.wgsl"),
+    include_str!("sunlight.wgsl"),
     include_str!("frame.wgsl"),
     include_str!("noise.wgsl"),
     include_str!("pbr.wgsl")
@@ -57,6 +60,7 @@ const SHADER: &str = concat!(
 pub struct Grass {
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    prepass_pipeline: wgpu::RenderPipeline,
     culling: Culling,
     args_readback: Readback,
     /// How many blades were drawn a few frames ago. `None` until that is known.
@@ -64,39 +68,51 @@ pub struct Grass {
 }
 
 impl Grass {
-    /// `frame_layout` describes the data in frame.wgsl.
+    /// `format` is the format of the image to draw to. `frame_layout` describes the data in
+    /// frame.wgsl, and `sunlight_layout` that in sunlight.wgsl.
     pub fn new(
-        gpu: &Gpu,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
         frame_layout: &wgpu::BindGroupLayout,
+        sunlight_layout: &wgpu::BindGroupLayout,
         shadow_map: &ShadowMap,
+        prepass: &Prepass,
         blades: &[Blade],
     ) -> Self {
-        // Every corner after the first two adds a triangle.
-        let topology = wgpu::PrimitiveTopology::TriangleStrip;
+        let primitive = wgpu::PrimitiveState {
+            // Every corner after the first two adds a triangle.
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            // Blades are flat, so both sides must be visible.
+            cull_mode: None,
+            ..Default::default()
+        };
         let pipeline = ScenePipeline {
             label: "grass",
             shader: SHADER,
-            bind_group_layouts: &[Some(frame_layout)],
+            bind_group_layouts: &[Some(frame_layout), Some(sunlight_layout)],
             vertex_buffers: &BLADE_BUFFERS,
-            primitive: wgpu::PrimitiveState {
-                topology,
-                // Blades are flat, so both sides must be visible.
-                cull_mode: None,
-                ..Default::default()
-            },
+            primitive,
         };
         Self {
-            pipeline: pipeline.create(gpu),
+            pipeline: pipeline.create(device, format),
             shadow_pipeline: shadow_map.create_pipeline(
-                &gpu.device,
+                device,
                 "grass shadows",
                 SHADER,
                 &BLADE_BUFFERS,
-                topology,
+                primitive.topology,
             ),
-            culling: Culling::new(&gpu.device, frame_layout, blades),
+            prepass_pipeline: prepass.create_pipeline(
+                device,
+                "grass prepass",
+                SHADER,
+                "vs_prepass",
+                &BLADE_BUFFERS,
+                primitive,
+            ),
+            culling: Culling::new(device, frame_layout, blades),
             args_readback: Readback::new(
-                &gpu.device,
+                device,
                 "readable grass draw args",
                 size_of::<[DrawIndirectArgs; 2]>() as wgpu::BufferAddress,
             ),
@@ -122,7 +138,13 @@ impl Grass {
         self.culling.draw(pass);
     }
 
-    /// Bind group 0 must already hold the data for this frame.
+    /// `pass` must come from `Prepass::begin`.
+    pub fn draw_prepass(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_pipeline(&self.prepass_pipeline);
+        self.culling.draw(pass);
+    }
+
+    /// Bind groups 0 and 1 must already hold the data for this frame.
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
         self.culling.draw(pass);
@@ -207,6 +229,8 @@ mod tests {
                     include_str!("grass_test.wgsl"),
                     include_str!("grass.wgsl"),
                     include_str!("blade.wgsl"),
+                    include_str!("surface.wgsl"),
+                    include_str!("sunlight.wgsl"),
                     include_str!("frame.wgsl"),
                     include_str!("noise.wgsl"),
                     include_str!("pbr.wgsl")

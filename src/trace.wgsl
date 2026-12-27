@@ -6,7 +6,7 @@ struct Node {
     min: vec3f,
     first: u32,
     max: vec3f,
-    item_count: u32,
+    count_and_next: u32,
 }
 
 // One corner, and the way from there to the other two. The numbers of the corners are
@@ -40,7 +40,7 @@ struct Instance {
     material: u32,
 }
 
-// Everything a ray can hit. See `Scene` in ray_tracer.rs. First come the boxes around the
+// Everything a ray can hit. See `Scene` in ray_scene.rs. First come the boxes around the
 // grass, then those of all meshes, one mesh after the other.
 @group(1) @binding(0) var<storage, read> nodes: array<Node>;
 @group(1) @binding(1) var<storage, read> triangles: array<Triangle>;
@@ -114,24 +114,34 @@ fn distance_to_ground(origin: vec3f, direction: vec3f, size: f32) -> f32 {
 // Like `traced_sunlight`, but for a place on the ground.
 fn traced_sunlight_on_ground(position: vec3f, to_light: vec3f) -> f32 {
     // 0.1 mm up, like there. The ground itself is never in the way of the sun.
-    let blocked = is_blocked(position + vec3f(0.0, 0.0001, 0.0), to_light);
+    let blocked = is_blocked(position + vec3f(0.0, 0.0001, 0.0), to_light, ON_SOLID);
     return select(1.0, 0.0, blocked);
 }
 
-// Whether a ray hits a mesh at all. Doesn't know the grass yet. Faster than `trace`, because it can stop at the first
-// triangle it finds.
-fn is_blocked(origin: vec3f, direction: vec3f) -> bool {
+// What a ray to the sun starts on.
+const ON_SOLID = 0u;
+const ON_BLADE = 1u;
+// A blade with fewer corners than the one in `bent_blades`, and up to twice as wide. See
+// grass_culling.wgsl.
+const ON_SIMPLE_BLADE = 2u;
+
+// Whether anything is in the way of a ray. The ground doesn't count. Faster than `trace_solid`
+// and `trace_grass`, because it can stop at the first thing it finds. `start` is one of the
+// constants above.
+fn is_blocked(origin: vec3f, direction: vec3f, start: u32) -> bool {
     for (var i = 0u; i < arrayLength(&instances); i++) {
         let to_mesh = instances[i].to_mesh;
-        if is_blocked_by_mesh(
+        if is_blocked_in_tree(
+            false,
             instances[i].root,
             (to_mesh * vec4f(origin, 1.0)).xyz,
             (to_mesh * vec4f(direction, 0.0)).xyz,
+            start,
         ) {
             return true;
         }
     }
-    return false;
+    return is_blocked_in_tree(true, 0, origin, direction, start);
 }
 
 // 1 if the sun can be seen from the place that was hit, otherwise 0. Follows a second ray
@@ -156,7 +166,7 @@ fn traced_sunlight(hit: Hit, weights: vec3f, to_light: vec3f) -> f32 {
     }
     let world = (instances[hit.instance].to_world * vec4f(start, 1.0)).xyz;
     // 0.1 mm more, or rounding errors could make the ray hit the triangle it starts on.
-    let blocked = is_blocked(world + flat_normal(hit) * 0.0001, to_light);
+    let blocked = is_blocked(world + flat_normal(hit) * 0.0001, to_light, ON_SOLID);
     return select(1.0, 0.0, blocked);
 }
 
@@ -249,7 +259,7 @@ fn trace_tree(
         // Go down to the items, always into the closer box. A hit in there often makes
         // the other one unnecessary.
         var missed = false;
-        while nodes[index].item_count == 0 {
+        while item_count(index) == 0 {
             let first = nodes[index].first;
             let to_first = distance_to_box(first, origin, inverse);
             let to_second = distance_to_box(first + 1, origin, inverse);
@@ -268,7 +278,7 @@ fn trace_tree(
             continue;
         }
         let first = nodes[index].first;
-        for (var i = first; i < first + nodes[index].item_count; i++) {
+        for (var i = first; i < first + item_count(index); i++) {
             var distance = NOTHING;
             if grass {
                 distance = cross_blade(i, origin, direction).distance;
@@ -284,44 +294,50 @@ fn trace_tree(
     return closest;
 }
 
-// Whether there is any triangle in the way, in mesh space. Simpler than `trace_tree`, because
-// no distances have to be compared.
-fn is_blocked_by_mesh(root: u32, origin: vec3f, direction: vec3f) -> bool {
+// Whether any item of a tree is in the way. `grass` means the same as in `trace_tree`. This is
+// simpler, because the first hit is good enough, so the order of the boxes doesn't matter. Each
+// box knows where to go on after it. A stack like the one above would take more time than all the
+// rest, at least on an AMD Radeon 780M.
+fn is_blocked_in_tree(
+    grass: bool,
+    root: u32,
+    origin: vec3f,
+    direction: vec3f,
+    start: u32,
+) -> bool {
     let inverse = invert(direction);
-    if distance_to_box(root, origin, inverse) == NOTHING {
-        return false;
-    }
-    // Only boxes that the ray hits get in here.
-    var stack: array<u32, MAX_DEPTH>;
-    var waiting = 0u;
     var index = root;
     loop {
-        let first = nodes[index].first;
-        let count = nodes[index].item_count;
-        for (var i = first; i < first + count; i++) {
-            if distance_to_triangle(i, origin, direction) < NOTHING {
-                return true;
+        var next = nodes[index].count_and_next >> 3;
+        if distance_to_box(index, origin, inverse) < NOTHING {
+            let first = nodes[index].first;
+            let count = item_count(index);
+            if count == 0 {
+                next = first; // Look inside.
+            }
+            for (var i = first; i < first + count; i++) {
+                if grass {
+                    if cross_blade(i, origin, direction).distance < NOTHING
+                        && !(start != ON_SOLID && is_on_blade(i, origin, start == ON_SIMPLE_BLADE))
+                    {
+                        return true;
+                    }
+                } else if distance_to_triangle(i, origin, direction) < NOTHING {
+                    return true;
+                }
             }
         }
-        if count == 0 {
-            let hits_first = distance_to_box(first, origin, inverse) < NOTHING;
-            let hits_second = distance_to_box(first + 1, origin, inverse) < NOTHING;
-            if hits_first && hits_second {
-                stack[waiting] = first + 1;
-                waiting++;
-            }
-            if hits_first || hits_second {
-                index = select(first + 1, first, hits_first);
-                continue;
-            }
-        }
-        if waiting == 0 {
+        if next == 0 {
             break;
         }
-        waiting--;
-        index = stack[waiting];
+        index = next;
     }
     return false;
+}
+
+// How many items are in a box. 0 if there are two more boxes instead.
+fn item_count(node: u32) -> u32 {
+    return nodes[node].count_and_next & 7;
 }
 
 // 1 / direction, for `distance_to_box`.
@@ -411,4 +427,39 @@ fn cross_blade(index: u32, origin: vec3f, direction: vec3f) -> Crossing {
         }
     }
     return closest;
+}
+
+// Whether a place is on this blade. A ray that starts there must not hit it: because of rounding
+// errors it could start on the wrong side, and a simplified blade has a slightly different shape
+// than the one in `bent_blades`.
+fn is_on_blade(index: u32, place: vec3f, simplified: bool) -> bool {
+    let blade = bent_blades[index];
+    let right = vec2f(blade.right_x, blade.right_z);
+    let from_root = to_blade(right, place - vec3f(blade.root.x, 0.0, blade.root.y));
+    // `to_blade` stretches x and z by the length of `right`.
+    let unstretched = vec2f(1.0, 1.0 / length(right));
+
+    // Seen along the flat side, the blade is just three lines. How far is it to the nearest one,
+    // and how far left or right of the middle is the place there?
+    let joints = array(vec3f(0.0), blade.low, blade.high, blade.tip);
+    var nearest = NOTHING;
+    var sideways = 0.0;
+    for (var i = 0; i < 3; i++) {
+        let offset = from_root - joints[i];
+        let line = joints[i + 1] - joints[i];
+        let flat_offset = offset.yz * unstretched;
+        let flat_line = line.yz * unstretched;
+        let along = saturate(dot(flat_offset, flat_line) / dot(flat_line, flat_line));
+        let distance = distance(flat_offset, flat_line * along);
+        if distance < nearest {
+            nearest = distance;
+            sideways = offset.x - line.x * along;
+        }
+    }
+    // A curve that is replaced by two straight pieces is off by up to 1/32 of its length for each
+    // radian that it bends.
+    let error = length(blade.tip.yz * unstretched) * length(blade.bend) / 32.0;
+    // The half width is the length of `right`, and `sideways` is stretched by that once more.
+    return nearest < 0.0005 + select(0.0, error, simplified)
+        && abs(sideways) < dot(right, right) * select(1.1, 2.2, simplified);
 }

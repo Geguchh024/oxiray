@@ -11,7 +11,7 @@ struct Node {
     min: vec3f,
     first: u32,
     max: vec3f,
-    item_count: u32,
+    count_and_next: u32,
 }
 
 // Some neighbors in the list of boxes.
@@ -20,7 +20,7 @@ struct Level {
     count: u32,
 }
 
-// The boxes around the grass come first. See `Scene` in ray_tracer.rs.
+// The boxes around the grass come first. See `Scene` in ray_scene.rs.
 @group(2) @binding(0) var<storage, read_write> nodes: array<Node>;
 @group(2) @binding(1) var<uniform> level: Level;
 
@@ -55,7 +55,7 @@ fn fit_boxes(@builtin(global_invocation_id) id: vec3u) {
     }
     let index = level.first + id.x;
     let first = nodes[index].first;
-    let blade_count = nodes[index].item_count;
+    let blade_count = nodes[index].count_and_next & 7;
     var bounds: Bounds;
     if blade_count == 0 {
         bounds.min = min(nodes[first].min, nodes[first + 1].min);

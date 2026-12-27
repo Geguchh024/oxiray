@@ -9,6 +9,7 @@ use crate::{
     gpu::{Frame, Gpu},
     gpu_timer::{GpuTimer, PASSES, Pass},
     grass::BLADE_COUNT,
+    renderer::{Settings, Shadows, View},
 };
 
 pub struct Ui {
@@ -19,8 +20,8 @@ pub struct Ui {
     timer: FrameTimer,
     /// How long the GPU worked on each `Pass`, as text.
     gpu_times: [String; PASSES],
-    /// Whether to show what the ray tracer sees, instead of the normal scene.
-    pub ray_tracing: bool,
+    /// What the user wants to see.
+    pub settings: Settings,
 }
 
 impl Ui {
@@ -44,7 +45,10 @@ impl Ui {
             renderer: egui_wgpu::Renderer::new(&gpu.device, gpu.ui_format(), Default::default()),
             timer: FrameTimer::new(Instant::now()),
             gpu_times: std::array::from_fn(|_| "...".into()),
-            ray_tracing: false,
+            settings: Settings {
+                view: View::Scene,
+                shadows: Shadows::Map,
+            },
         }
     }
 
@@ -173,9 +177,10 @@ impl Ui {
                         row("FPS", "...".into());
                         row("Frame time", "...".into());
                     }
-                    let [culling, shadows, rays, scene, overlay] = &self.gpu_times;
+                    let [culling, shadows, prepass, rays, scene, overlay] = &self.gpu_times;
                     row("GPU culling", culling.clone());
                     row("GPU shadows", shadows.clone());
+                    row("GPU prepass", prepass.clone());
                     row("GPU rays", rays.clone());
                     row("GPU scene", scene.clone());
                     row("GPU overlay", overlay.clone());
@@ -187,7 +192,24 @@ impl Ui {
                     row("GPU", gpu.name.clone());
                     row("Backend", gpu.backend.to_string());
                 });
-                ui.checkbox(&mut self.ray_tracing, "Ray tracing (no grass shadows yet)");
+                let Settings { view, shadows } = &mut self.settings;
+                egui::ComboBox::from_label("View")
+                    .selected_text(view.name())
+                    .show_ui(ui, |ui| {
+                        for choice in View::ALL {
+                            ui.selectable_value(view, choice, choice.name());
+                        }
+                    });
+                // The other views don't use this.
+                ui.add_enabled_ui(*view == View::Scene, |ui| {
+                    egui::ComboBox::from_label("Shadows")
+                        .selected_text(shadows.name())
+                        .show_ui(ui, |ui| {
+                            for choice in Shadows::ALL {
+                                ui.selectable_value(shadows, choice, choice.name());
+                            }
+                        });
+                });
             });
     }
 }
