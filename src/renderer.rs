@@ -1,0 +1,662 @@
+//! Decides what a frame contains and records the GPU commands for it.
+
+use glam::{Mat4, Vec3, Vec4};
+use wgpu::util::DeviceExt;
+
+use crate::{
+    camera::OrbitCamera,
+    gpu::{Frame, Gpu},
+    gpu_timer::{GpuTimer, Pass},
+    grass::{BLADE_COUNT, Grass, scatter_blades},
+    ground::Ground,
+    model::{Material, MaterialFactors, Mesh, Model, TextureKind, Vertex},
+    pipeline::{DEPTH_FORMAT, SAMPLES, ScenePipeline},
+    ray_tracer::RayTracer,
+    shadow::{self, ShadowMap},
+    texture::{ModelTextures, TextureLoader, solid_texture},
+};
+
+/// Linear RGB. The GPU converts it to sRGB (89, 124, 149), or #597C95, when it
+/// writes the pixel. A color picker should show that value on every platform.
+pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.1,
+    g: 0.2,
+    b: 0.3,
+    a: 1.0,
+};
+
+/// Where the sun is, seen from the scene.
+const TO_LIGHT: Vec3 = Vec3::new(0.5, 1.0, 0.8);
+/// Linear RGB. A white, matte surface facing the light reflects 1/pi of it, so a
+/// value of pi would make that surface exactly white.
+const LIGHT_COLOR: Vec3 = Vec3::new(3.0, 2.9, 2.7);
+/// Light from the surroundings: bluish from above, brownish from below.
+const SKY_COLOR: Vec3 = Vec3::new(0.45, 0.55, 0.7);
+const GROUND_COLOR: Vec3 = Vec3::new(0.12, 0.1, 0.08);
+
+/// Data shared by everything in a frame. Must match `Frame` in frame.wgsl, where the
+/// `Vec4`s are explained.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FrameUniform {
+    pub view_projection: Mat4,
+    pub inverse_view_projection: Mat4,
+    pub camera_position: Vec4,
+    pub to_light: Vec4,
+    pub light_color: Vec4,
+    pub sky_color: Vec4,
+    pub ground_color: Vec4,
+    pub sun_projection: Mat4,
+    /// Seconds since the start.
+    pub time: f32,
+    /// WGSL rounds the size of a struct with a matrix up to a multiple of 16.
+    pub padding: [f32; 3],
+}
+
+/// Data for one copy of a mesh. Drawing 100,000 copies takes one draw call with
+/// 100,000 of these in the instance buffer.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Instance {
+    /// Mesh space to world space.
+    model: Mat4,
+}
+
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
+
+/// Starts at 8 to leave room for more vertex attributes.
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
+
+/// How the buffers of a mesh are laid out.
+pub const MESH_BUFFERS: [Option<wgpu::VertexBufferLayout>; 2] = [
+    // Slot 0 advances once per vertex...
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    }),
+    // ...and slot 1 once per copy of the mesh.
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Instance>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &INSTANCE_ATTRIBUTES,
+    }),
+];
+
+pub struct Renderer {
+    pipeline: wgpu::RenderPipeline,
+    frame_buffer: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    /// What the scene is drawn to, before it is averaged into the final image.
+    color: wgpu::Texture,
+    depth: wgpu::Texture,
+    shadow_map: ShadowMap,
+    /// Height of the model above the ground, in meters.
+    model_height: f32,
+    texture_loader: TextureLoader,
+    material_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Stand-ins for textures a material doesn't have. White leaves the factor it
+    /// is multiplied by unchanged; the flat normal points straight out.
+    white: wgpu::Texture,
+    flat_normal: wgpu::Texture,
+    ground: Ground,
+    grass: Grass,
+    ray_tracer: RayTracer,
+    /// Whether the last frame was drawn by `ray_tracer`.
+    ray_traced: bool,
+    /// Empty until a model has been loaded.
+    meshes: Vec<GpuMesh>,
+}
+
+/// A `Mesh` that has been uploaded to the GPU.
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+    instances: wgpu::Buffer,
+    instance_count: u32,
+    material: wgpu::BindGroup,
+}
+
+impl Renderer {
+    /// Creates everything that stays the same from frame to frame. Building
+    /// pipelines is slow, so it must never happen while drawing.
+    pub fn new(gpu: &Gpu) -> Self {
+        let device = &gpu.device;
+
+        // COPY_DST because `render` writes a new matrix into it every frame.
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame"),
+            size: size_of::<FrameUniform>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_map = ShadowMap::new(device, &frame_buffer);
+        let frame_layout = create_frame_layout(device);
+        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame"),
+            layout: &frame_layout,
+            entries: &frame_entries(&frame_buffer, &shadow_map),
+        });
+
+        let material_layout = create_material_layout(device);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material"),
+            // The glTF default. Files can ask for clamping, which we ignore.
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            // Blend between texels, and also between mip levels, so there is no
+            // visible line where one level changes to the next.
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // Takes extra samples on surfaces seen at a shallow angle, which would
+            // otherwise look blurry.
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+
+        let blades = scatter_blades(BLADE_COUNT);
+        Self {
+            pipeline: create_pipeline(gpu, &[Some(&frame_layout), Some(&material_layout)]),
+            frame_buffer,
+            frame_bind_group,
+            // Replaced by ones of the right size when the first frame is drawn.
+            color: create_target(device, (1, 1), gpu.scene_format()),
+            depth: create_target(device, (1, 1), DEPTH_FORMAT),
+            model_height: 0.0,
+            texture_loader: TextureLoader::new(device),
+            material_layout,
+            sampler,
+            white: solid_texture(device, &gpu.queue, [255; 4], TextureKind::Data),
+            flat_normal: solid_texture(
+                device,
+                &gpu.queue,
+                [128, 128, 255, 255],
+                TextureKind::Normal,
+            ),
+            ground: Ground::new(gpu, &frame_layout),
+            grass: Grass::new(gpu, &frame_layout, &shadow_map, &blades),
+            ray_tracer: RayTracer::new(device, gpu.scene_format(), &frame_layout, &blades),
+            ray_traced: false,
+            shadow_map,
+            meshes: Vec::new(),
+        }
+    }
+
+    /// Uploads a model, replacing the current one.
+    pub fn set_model(&mut self, gpu: &Gpu, model: &Model) {
+        let textures =
+            self.texture_loader
+                .load(&gpu.device, &gpu.queue, &model.images, &model.textures);
+        let materials: Vec<wgpu::BindGroup> = model
+            .materials
+            .iter()
+            .map(|material| self.create_material(&gpu.device, material, &textures))
+            .collect();
+        self.meshes = model
+            .meshes
+            .iter()
+            .map(|mesh| GpuMesh::upload(&gpu.device, mesh, materials[mesh.material].clone()))
+            .collect();
+        self.model_height = model.bounds().1.y;
+        self.ray_tracer
+            .set_model(&gpu.device, model, &textures, &self.sampler);
+    }
+
+    /// The binding numbers must match `create_material_layout` and mesh.wgsl.
+    fn create_material(
+        &self,
+        device: &wgpu::Device,
+        material: &Material,
+        textures: &ModelTextures,
+    ) -> wgpu::BindGroup {
+        let factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material factors"),
+            contents: bytemuck::bytes_of(&material.factors),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let view = |index: Option<usize>, fallback: &wgpu::Texture| match index {
+            Some(index) => textures.view(index),
+            None => fallback.create_view(&Default::default()),
+        };
+        let views = [
+            view(material.base_color, &self.white),
+            view(material.metallic_roughness, &self.white),
+            view(material.normal, &self.flat_normal),
+            view(material.occlusion, &self.white),
+            view(material.emissive, &self.white),
+        ];
+
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: factors.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+        ];
+        entries.extend(
+            (2..)
+                .zip(&views)
+                .map(|(binding, view)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }),
+        );
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.material_layout,
+            entries: &entries,
+        })
+    }
+
+    /// `time` is in seconds and drives everything that moves by itself. With `ray_tracing`,
+    /// the ray tracer draws the scene.
+    pub fn render(
+        &mut self,
+        gpu: &Gpu,
+        frame: &Frame,
+        camera: &OrbitCamera,
+        time: f32,
+        timer: Option<&GpuTimer>,
+        ray_tracing: bool,
+    ) {
+        let (width, height) = frame.size();
+        let view_projection = camera.view_projection(width as f32 / height as f32);
+        let uniform = FrameUniform {
+            view_projection,
+            inverse_view_projection: view_projection.inverse(),
+            camera_position: camera.position().extend(1.0),
+            to_light: TO_LIGHT.normalize().extend(0.0),
+            light_color: LIGHT_COLOR.extend(0.0),
+            sky_color: SKY_COLOR.extend(0.0),
+            ground_color: GROUND_COLOR.extend(0.0),
+            sun_projection: shadow::sun_projection(TO_LIGHT.normalize(), self.model_height),
+            time,
+            padding: [0.0; 3],
+        };
+        gpu.queue
+            .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        // Commands are only recorded here. Nothing runs until `submit`.
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+        let skipped: &[Pass] = if ray_tracing {
+            self.ray_tracer.draw(
+                &gpu.device,
+                &mut encoder,
+                &self.frame_bind_group,
+                &frame.scene_view,
+                frame.size(),
+                timer,
+            );
+            &[Pass::Culling, Pass::Shadows]
+        } else {
+            self.draw_scene(gpu, frame, &mut encoder, timer);
+            &[Pass::Rays]
+        };
+        if let Some(timer) = timer {
+            for &pass in skipped {
+                timer.skip(&mut encoder, pass);
+            }
+        }
+        gpu.queue.submit([encoder.finish()]);
+
+        self.ray_traced = ray_tracing;
+        if !ray_tracing {
+            self.grass.end_frame(gpu);
+        }
+    }
+
+    /// The normal way of drawing: triangle by triangle.
+    fn draw_scene(
+        &mut self,
+        gpu: &Gpu,
+        frame: &Frame,
+        encoder: &mut wgpu::CommandEncoder,
+        timer: Option<&GpuTimer>,
+    ) {
+        // These must match the image exactly. Comparing with the real image, instead
+        // of listening for resize events, means they can't disagree.
+        let size = frame.size();
+        if (self.depth.width(), self.depth.height()) != size {
+            self.color = create_target(&gpu.device, size, gpu.scene_format());
+            self.depth = create_target(&gpu.device, size, DEPTH_FORMAT);
+        }
+        let color_view = self.color.create_view(&Default::default());
+        let depth_view = self.depth.create_view(&Default::default());
+
+        self.grass.cull(encoder, &self.frame_bind_group, timer);
+        {
+            let timestamps = timer.map(|timer| timer.measure_render(Pass::Shadows));
+            let mut pass = self.shadow_map.begin(encoder, timestamps);
+            for mesh in &self.meshes {
+                mesh.draw(&mut pass);
+            }
+            self.grass.draw_shadows(&mut pass);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    // At the end of the pass, the average of the samples of each
+                    // pixel is written here...
+                    resolve_target: Some(&frame.scene_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        // ...and after that nobody needs the samples any more.
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        // Depth is reversed, so 0 means infinitely far away.
+                        load: wgpu::LoadOp::Clear(0.0),
+                        // Nothing reads it after this pass.
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timer.map(|timer| timer.measure_render(Pass::Scene)),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            for mesh in &self.meshes {
+                pass.set_bind_group(1, &mesh.material, &[]);
+                mesh.draw(&mut pass);
+            }
+            self.grass.draw(&mut pass);
+            // Last, because most of it is hidden, and hidden pixels cost little.
+            self.ground.draw(&mut pass);
+        } // Dropping the pass ends it, which `encoder.finish()` requires.
+    }
+
+    /// How many blades of grass were drawn a few frames ago, if known.
+    pub fn visible_blades(&self) -> Option<u32> {
+        if self.ray_traced {
+            return Some(BLADE_COUNT as u32); // Any ray can hit any of them.
+        }
+        self.grass.visible_count
+    }
+}
+
+impl GpuMesh {
+    fn upload(device: &wgpu::Device, mesh: &Mesh, material: wgpu::BindGroup) -> Self {
+        let instances: Vec<Instance> = mesh
+            .instances
+            .iter()
+            .map(|&model| Instance { model })
+            .collect();
+        let buffer = |label, contents, usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        Self {
+            vertices: buffer(
+                "vertices",
+                bytemuck::cast_slice(&mesh.vertices),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            indices: buffer(
+                "indices",
+                bytemuck::cast_slice(&mesh.indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+            index_count: mesh.indices.len() as u32,
+            instances: buffer(
+                "instances",
+                bytemuck::cast_slice(&instances),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            instance_count: instances.len() as u32,
+            material,
+        }
+    }
+}
+
+impl GpuMesh {
+    /// The pipeline and the bind groups must already be set.
+    fn draw(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_vertex_buffer(1, self.instances.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..self.instance_count);
+    }
+}
+
+/// Describes the data in frame.wgsl. A bind group layout says which resources a shader
+/// expects; a bind group supplies the actual ones.
+pub fn create_frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame"),
+        entries: &[
+            entry(
+                0,
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
+            entry(
+                1,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            entry(
+                2,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            ),
+        ],
+    })
+}
+
+/// The resources for `create_frame_layout`.
+pub fn frame_entries<'a>(
+    buffer: &'a wgpu::Buffer,
+    shadow_map: &'a ShadowMap,
+) -> [wgpu::BindGroupEntry<'a>; 3] {
+    [
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::TextureView(&shadow_map.view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Sampler(&shadow_map.sampler),
+        },
+    ]
+}
+
+/// Describes a material to the pipeline: factors, a sampler and five textures.
+fn create_material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    };
+    let texture = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("material"),
+        entries: &[
+            entry(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<MaterialFactors>() as u64),
+                },
+            ),
+            entry(
+                1,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+            entry(2, texture), // base color
+            entry(3, texture), // metallic-roughness
+            entry(4, texture), // normal
+            entry(5, texture), // occlusion
+            entry(6, texture), // emissive
+        ],
+    })
+}
+
+fn create_pipeline(gpu: &Gpu, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgpu::RenderPipeline {
+    let pipeline = ScenePipeline {
+        label: "mesh",
+        // The shader text is compiled into the program, so there is no file to find
+        // at runtime. WGSL has no `import`, so join the files. mesh.wgsl comes first
+        // to keep the line numbers in its error messages right.
+        shader: concat!(
+            include_str!("mesh.wgsl"),
+            include_str!("lighting.wgsl"),
+            include_str!("frame.wgsl"),
+            include_str!("pbr.wgsl")
+        ),
+        bind_group_layouts: layouts,
+        vertex_buffers: &MESH_BUFFERS,
+        primitive: wgpu::PrimitiveState {
+            // Skip triangles facing away: a solid object hides them anyway.
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+    };
+    pipeline.create(gpu)
+}
+
+/// A texture the scene is drawn to, with several samples per pixel.
+fn create_target(
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpu::{read_buffer, test_device};
+
+    /// Runs pbr_test.wgsl for 5 roughnesses (0.2 to 1) and 4 view angles.
+    #[test]
+    fn lighting_formulas_match_reference_values() {
+        // How much light a perfect mirror material returns, from a separate
+        // program using another method. One row per view angle.
+        const MIRROR: [[f32; 5]; 4] = [
+            [0.983, 0.875, 0.809, 0.719, 0.600],
+            [0.995, 0.926, 0.779, 0.620, 0.448],
+            [0.998, 0.954, 0.800, 0.576, 0.366],
+            [0.998, 0.967, 0.825, 0.559, 0.307],
+        ];
+
+        let (device, queue) = test_device();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("pbr_test.wgsl"), include_str!("pbr.wgsl")).into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let results = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 20 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: results.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(5, 4, 1);
+        }
+        queue.submit([encoder.finish()]);
+
+        let bytes = read_buffer(&device, &queue, &results);
+        for (i, result) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let [mirror, white, mirror_area, approximation] =
+                bytemuck::pod_read_unaligned::<[f32; 4]>(result);
+            let (row, column) = (i / 5, i % 5);
+            let case = format!("view angle {row}, roughness {column}");
+
+            assert!((mirror_area - 1.0).abs() < 0.01, "{case}: {mirror_area}");
+            let expected = MIRROR[row][column];
+            assert!((mirror - expected).abs() < 0.01, "{case}: {mirror}");
+            // The ambient curve is only a rough fit; it is off by up to 0.19.
+            assert!(
+                (approximation - expected).abs() < 0.2,
+                "{case}: {approximation}"
+            );
+            // No surface may return more light than it receives. The glTF standard
+            // breaks this at shallow angles (up to 1.2 for a glossy white surface),
+            // so only the steeper half is checked.
+            if row >= 2 {
+                assert!(white < 1.005, "{case}: {white}");
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+# This project lives in a OneDrive folder. Keep the gigabytes of intermediate
+# build files in ~/.cargo instead, so OneDrive doesn't upload (or lock) them.
+# Only the finished .exe/.wasm still lands in ./target.
+[build]
+build-dir = "{cargo-cache-home}/build/{workspace-path-hash}"

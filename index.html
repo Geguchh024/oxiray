@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Oxiray</title>
+    <!-- An empty icon stops the browser requesting /favicon.ico and logging a 404. -->
+    <link rel="icon" href="data:," />
+    <!-- Trunk compiles the crate to wasm and replaces this tag with its loader. -->
+    <link data-trunk rel="rust" />
+    <!-- Served next to the page, so the engine can fetch models at runtime. -->
+    <link data-trunk rel="copy-dir" href="assets" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #14181d;
+      }
+      /* CSS decides how big the canvas looks. The engine sets its pixel
+         resolution to match, including on high-DPI screens.
+         winit advises against border, padding or transform here. */
+      #canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+        touch-action: none;
+      }
+      #error {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        padding: 2rem;
+        background: #14181d;
+        color: #e8ecf0;
+        font: 1rem/1.5 system-ui, sans-serif;
+      }
+      #error[hidden] {
+        display: none;
+      }
+      #error h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.25rem;
+      }
+      #error p {
+        margin: 0;
+        max-width: 60ch;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <div id="error" role="alert" hidden>
+      <h1>Oxiray can't run</h1>
+      <p id="error-message"></p>
+    </div>
+    <noscript>This page needs JavaScript and WebGPU.</noscript>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+[build]
+# Integrity hashes guard against a tampered CDN. We serve our own files, and on
+# preload tags Chrome only logs a warning about them.
+no_sri = true
+
+[watch]
+# Watch only real inputs, so a native `cargo run` writing to target/ doesn't
+# trigger a web rebuild.
+watch = ["src", "assets", "index.html", "Cargo.toml"]
+
+[serve]
+port = 8080
+# Answer 404 for missing files instead of sending index.html.
+no_spa = true

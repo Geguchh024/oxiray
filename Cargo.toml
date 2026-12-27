@@ -1,0 +1,71 @@
+[package]
+name = "oxiray"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95" # required by egui 0.38
+publish = false
+
+[dependencies]
+# These move in lockstep. egui-wgpu 0.38.1 needs wgpu ^30 and winit ^0.30.13,
+# so wgpu 31 and the winit 0.31 betas are off-limits until egui catches up.
+# "=" stops `cargo update` from changing them behind our back.
+winit = "=0.30.13"
+# No "gles" and no "webgl": Vulkan/DX12/Metal natively, WebGPU in the browser.
+wgpu = { version = "=30.0.2", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "wgsl",
+    "dx12",
+    "metal",
+    "vulkan",
+    "webgpu",
+] }
+
+# Without the default features, which add clipboard, links and WebGL support.
+egui = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "=0.38.1", default-features = false }
+egui-winit = { version = "=0.38.1", default-features = false }
+
+bytemuck = { version = "1.25.2", features = ["derive"] }
+# "bytemuck" lets matrices and vectors be uploaded to the GPU as plain bytes.
+glam = { version = "0.34.4", features = ["bytemuck"] }
+# Without its default "import" feature: we decode images ourselves, see
+# `decode_image` in platform.rs.
+gltf = { version = "1.4.1", default-features = false, features = ["names", "utils"] }
+log = "0.4.35"
+# `Instant` that also works in the browser, where the one in `std` panics.
+web-time = "1.1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger = "0.11.13"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+pollster = "1.0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1.7"
+console_log = "1.1.0"
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3.108", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "ColorSpaceConversion",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageBitmap",
+    "ImageBitmapOptions",
+    "PremultiplyAlpha",
+    "Response",
+    "Window",
+] }
+
+# Optimize our own code a little. It is still quick to compile, but without this, building the
+# tree of boxes for the grass would take 1.5 s at every start.
+[profile.dev]
+opt-level = 1
+
+# The crates we use are compiled only once, so optimize them more.
+[profile.dev.package."*"]
+opt-level = 2
