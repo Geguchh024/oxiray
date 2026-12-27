@@ -297,4 +297,7 @@ the direction, `src/grass_tree.rs` needs the new one too, for the tests and for 
 - Ambient light is a rough approximation, so metals look a bit dark away from the sun.
 - Browsers hide the exact GPU model, so the overlay shows only its maker and family.
 
-The model's source and license are in [assets/LICENSES.md](assets/LICENSES.md).
+## License
+
+The code is under the [MIT license](LICENSE). The model is public domain (CC0), see
+[assets/LICENSES.md](assets/LICENSES.md).
