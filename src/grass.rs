@@ -63,6 +63,8 @@ pub struct Grass {
     prepass_pipeline: wgpu::RenderPipeline,
     culling: Culling,
     args_readback: Readback,
+    /// How many blades there are.
+    pub blade_count: usize,
     /// How many blades were drawn a few frames ago. `None` until that is known.
     pub visible_count: Option<u32>,
 }
@@ -92,6 +94,7 @@ impl Grass {
             bind_group_layouts: &[Some(frame_layout), Some(sunlight_layout)],
             vertex_buffers: &BLADE_BUFFERS,
             primitive,
+            blend: None,
         };
         Self {
             pipeline: pipeline.create(device, format),
@@ -116,8 +119,21 @@ impl Grass {
                 "readable grass draw args",
                 size_of::<[DrawIndirectArgs; 2]>() as wgpu::BufferAddress,
             ),
+            blade_count: blades.len(),
             visible_count: None,
         }
+    }
+
+    /// Replaces all blades.
+    pub fn set_blades(
+        &mut self,
+        device: &wgpu::Device,
+        frame_layout: &wgpu::BindGroupLayout,
+        blades: &[Blade],
+    ) {
+        self.culling = Culling::new(device, frame_layout, blades);
+        self.blade_count = blades.len();
+        self.visible_count = None;
     }
 
     /// Finds the blades that are in view, or whose shadow may be. Must come before the
@@ -174,7 +190,7 @@ const SQUARE_SIZE: f32 = 1.0 / 16.0;
 /// and of the shadow map) still in its cache. In random order, drawing takes about twice as
 /// long on a GPU without memory of its own.
 pub fn scatter_blades(count: usize) -> Vec<Blade> {
-    let mut random = Random(1);
+    let mut random = Random::new(1);
     let half = LAWN_SIZE / 2.0;
     let mut blades: Vec<Blade> = (0..count)
         .map(|_| Blade {
@@ -197,10 +213,14 @@ pub fn scatter_blades(count: usize) -> Vec<Blade> {
 
 /// A small random number generator (xorshift). Good enough for looks, and it gives
 /// the same lawn on every platform. It must not start at 0.
-struct Random(u32);
+pub struct Random(u32);
 
 impl Random {
-    fn between(&mut self, min: f32, max: f32) -> f32 {
+    pub fn new(start: u32) -> Self {
+        Self(start)
+    }
+
+    pub fn between(&mut self, min: f32, max: f32) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;

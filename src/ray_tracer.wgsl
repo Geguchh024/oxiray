@@ -1,6 +1,7 @@
 // Sends rays through every pixel, and lights what they hit. First one per pixel (`main`),
 // then more where there is an edge (`find_edges` and `smooth_edges`). Works together with
-// trace.wgsl, lighting.wgsl, soil.wgsl, blade.wgsl, noise.wgsl, frame.wgsl and pbr.wgsl.
+// trace.wgsl, lighting.wgsl, soil.wgsl, island.wgsl, night_sky.wgsl, flame.wgsl, blade.wgsl,
+// noise.wgsl, frame.wgsl and pbr.wgsl.
 
 @group(2) @binding(0) var image: texture_storage_2d<rgba16float, write>;
 // The next three are for `find_edges`, which reads the same image.
@@ -48,7 +49,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let pixel = vec2f(id.xy) + 0.5;
     let origin = frame.camera_position.xyz;
     let direction = ray_through(pixel);
-    var hit = trace_solid(origin, direction, LAWN_SIZE);
+    var hit = trace_solid_or_island(origin, direction);
     trace_grass(origin, direction, &hit);
     textureStore(image, id.xy, light_hit(hit, pixel, origin, direction));
 
@@ -112,7 +113,7 @@ fn smooth_edges(@builtin(global_invocation_id) id: vec3u) {
 // of the image. But what is on both sides of an edge is already known: the blades that this
 // pixel and the ones around it have seen. So only test those.
 fn trace_at_edge(pixel: vec2u, origin: vec3f, direction: vec3f) -> Hit {
-    var hit = trace_solid(origin, direction, LAWN_SIZE);
+    var hit = trace_solid_or_island(origin, direction);
     for (var i = 0; i < 9; i++) {
         // Outside of the image, this returns 0 or the nearest pixel. Both are harmless.
         let neighbor = vec2i(pixel) + vec2i(i % 3 - 1, i / 3 - 1);
@@ -124,6 +125,19 @@ fn trace_at_edge(pixel: vec2u, origin: vec3f, direction: vec3f) -> Hit {
         if distance < hit.distance {
             hit = Hit(distance, blade, GRASS);
         }
+    }
+    return hit;
+}
+
+// `trace_solid` only knows flat ground. At night, there is the island instead.
+fn trace_solid_or_island(origin: vec3f, direction: vec3f) -> Hit {
+    if frame.fire.w == 0.0 {
+        return trace_solid(origin, direction, LAWN_SIZE);
+    }
+    let hit = trace_solid(origin, direction, 0.0);
+    let to_island = distance_to_island(origin, direction);
+    if to_island < hit.distance {
+        return Hit(to_island, 0, GROUND);
     }
     return hit;
 }
@@ -148,12 +162,19 @@ fn is_edge(pixel: vec2i) -> bool {
 // The color of what a ray through this place in the image hits. Transparent if that is
 // nothing.
 fn light_hit(hit: Hit, pixel: vec2f, origin: vec3f, direction: vec3f) -> vec4f {
-    if hit.distance == NOTHING {
-        return vec4f(0.0);
-    }
+    let night = frame.fire.w > 0.0;
     var color = vec3f(0.0);
-    if hit.instance == GROUND {
-        color = light_ground(pixel, origin);
+    if hit.distance == NOTHING {
+        if !night {
+            return vec4f(0.0);
+        }
+        color = night_sky(direction, true);
+    } else if hit.instance == GROUND {
+        if night {
+            color = light_island_hit(hit, pixel, origin, direction);
+        } else {
+            color = light_ground(pixel, origin);
+        }
     } else if hit.instance == GRASS {
         color = light_grass(hit, origin, direction);
     } else {
@@ -161,7 +182,13 @@ fn light_hit(hit: Hit, pixel: vec2f, origin: vec3f, direction: vec3f) -> vec4f {
     }
     // The screen can't show more than 1. Without this limit, a single ray that hits a bright
     // highlight would make the average white, and its edge would look jagged again.
-    return vec4f(min(color, vec3f(1.0)), 1.0);
+    color = min(to_screen(color), vec3f(1.0));
+    if night {
+        // The same way of adding the flames as in the normal view.
+        let fire = flame(origin, direction, hit.distance);
+        color = color * (1.0 - fire) + fire;
+    }
+    return vec4f(color, 1.0);
 }
 
 // The color of the model where a ray hits it.
@@ -192,7 +219,7 @@ fn light_model(hit: Hit, pixel: vec2f, origin: vec3f, direction: vec3f) -> vec3f
     spot.position = origin + direction * hit.distance;
     spot.normal = smooth_normal(hit, weights);
     spot.tangent = smooth_tangent(hit, weights);
-    let sunlight = traced_sunlight(hit, weights, frame.to_light.xyz);
+    let sunlight = traced_sunlight(hit, weights, to_light(spot.position));
     return light_spot(spot, material.factors, texels, sunlight);
 }
 
@@ -208,8 +235,24 @@ fn light_grass(hit: Hit, origin: vec3f, direction: vec3f) -> vec3f {
     spot.outward = right * crossing.across;
     spot.along = crossing.along;
     spot.color = blade_color(blade.root, blade.tint, crossing.along);
-    let blocked = is_blocked(spot.position, frame.to_light.xyz, ON_BLADE);
+    let blocked = is_blocked(spot.position, to_light(spot.position), ON_BLADE);
     return light_blade(spot, select(1.0, 0.0, blocked));
+}
+
+// The direction from a place to the middle of the light, and in w how far away it is.
+fn to_light(place: vec3f) -> vec4f {
+    let light = light_at(place);
+    return vec4f(light.direction, light.distance);
+}
+
+// The color of the island or the sea where a ray hits it.
+fn light_island_hit(hit: Hit, pixel: vec2f, origin: vec3f, direction: vec3f) -> vec3f {
+    let place = origin + direction * hit.distance;
+    // How much of the ground a pixel covers. More, if it is seen from the side.
+    let to_side = distance(direction, ray_through(pixel + vec2f(1.0, 0.0)));
+    let pixel_size = hit.distance * to_side / max(-direction.y, 0.001);
+    let above = place + vec3f(0.0, 0.0002, 0.0);
+    return light_island(place, pixel_size, traced_sunlight_on_ground(above, to_light(above)));
 }
 
 // The color of the ground where the ray through a pixel hits it.
@@ -220,7 +263,7 @@ fn light_ground(pixel: vec2f, origin: vec3f) -> vec3f {
     let below = place_on_ground(pixel + vec2f(0.0, 1.0), origin);
     let pixel_size = max(distance(place, right), distance(place, below));
 
-    let sunlight = traced_sunlight_on_ground(place, frame.to_light.xyz);
+    let sunlight = traced_sunlight_on_ground(place, to_light(place));
     return light_soil(place, pixel_size, sunlight);
 }
 

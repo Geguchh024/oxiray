@@ -3,7 +3,7 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use glam::{
-    Mat4, Vec3,
+    Mat4, Vec3, Vec4,
     camera::rh::{proj::directx::perspective_infinite_reverse, view::look_at_mat4},
 };
 
@@ -40,6 +40,21 @@ impl OrbitCamera {
             // Whatever we look at stands on the ground, so stay just above it.
             floor: min.y + radius * 0.1,
         }
+    }
+
+    /// Places the camera on another side, given as angles in radians: around the vertical axis, and
+    /// above the horizon.
+    pub fn looking_from(self, yaw: f32, pitch: f32) -> Self {
+        Self { yaw, pitch, ..self }
+    }
+
+    /// The direction from the camera through a place in the window, given as a part of its width
+    /// and height from the top left.
+    pub fn direction_through(&self, aspect: f32, right: f32, down: f32) -> Vec3 {
+        // Depth 0 is infinitely far away. A point there is just a direction, with w = 0.
+        let place = Vec4::new(right * 2.0 - 1.0, 1.0 - down * 2.0, 0.0, 1.0);
+        let direction = self.view_projection(aspect).inverse() * place;
+        direction.truncate().normalize()
     }
 
     /// Follows a mouse drag, given as a fraction of the window height. The object
@@ -113,6 +128,23 @@ mod tests {
                     assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0, "{aspect} {ndc}");
                     assert!(ndc.z > 0.0 && ndc.z < 1.0, "{aspect} {ndc}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn directions_lead_to_what_is_at_that_place() {
+        for aspect in [0.5, 1.8] {
+            let camera = OrbitCamera::framing(MIN, MAX).looking_from(2.0, 0.3);
+            for point in [MIN, MAX, Vec3::new(2.2, 3.0, 6.0)] {
+                let ndc = camera.view_projection(aspect).project_point3(point);
+                let (right, down) = (ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                let direction = camera.direction_through(aspect, right, down);
+                let expected = (point - camera.position()).normalize();
+                assert!(
+                    direction.distance(expected) < 1e-4,
+                    "{direction}, {expected}"
+                );
             }
         }
     }

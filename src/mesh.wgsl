@@ -90,5 +90,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         // The shadow map doesn't know the fine detail of the normal map, only the mesh.
         light = sunlight_on_surface(in.world_position, normalize(in.world_normal));
     }
-    return vec4f(light_spot(spot, material, texels, light), 1.0);
+    return vec4f(to_screen(light_spot(spot, material, texels, light)), 1.0);
 }

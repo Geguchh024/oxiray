@@ -112,13 +112,13 @@ fn distance_to_ground(origin: vec3f, direction: vec3f, size: f32) -> f32 {
 }
 
 // Like `traced_sunlight`, but for a place on the ground.
-fn traced_sunlight_on_ground(position: vec3f, to_light: vec3f) -> f32 {
+fn traced_sunlight_on_ground(position: vec3f, to_light: vec4f) -> f32 {
     // 0.1 mm up, like there. The ground itself is never in the way of the sun.
     let blocked = is_blocked(position + vec3f(0.0, 0.0001, 0.0), to_light, ON_SOLID);
     return select(1.0, 0.0, blocked);
 }
 
-// What a ray to the sun starts on.
+// What a ray to the light starts on.
 const ON_SOLID = 0u;
 const ON_BLADE = 1u;
 // A blade with fewer corners than the one in `bent_blades`, and up to twice as wide. See
@@ -126,28 +126,30 @@ const ON_BLADE = 1u;
 const ON_SIMPLE_BLADE = 2u;
 
 // Whether anything is in the way of a ray. The ground doesn't count. Faster than `trace_solid`
-// and `trace_grass`, because it can stop at the first thing it finds. `start` is one of the
-// constants above.
-fn is_blocked(origin: vec3f, direction: vec3f, start: u32) -> bool {
+// and `trace_grass`, because it can stop at the first thing it finds. `to_light` is the direction
+// to the light, and w is how far away that is: what comes after it doesn't count. `start` is one
+// of the constants above.
+fn is_blocked(origin: vec3f, to_light: vec4f, start: u32) -> bool {
     for (var i = 0u; i < arrayLength(&instances); i++) {
         let to_mesh = instances[i].to_mesh;
         if is_blocked_in_tree(
             false,
             instances[i].root,
             (to_mesh * vec4f(origin, 1.0)).xyz,
-            (to_mesh * vec4f(direction, 0.0)).xyz,
+            (to_mesh * vec4f(to_light.xyz, 0.0)).xyz,
+            to_light.w,
             start,
         ) {
             return true;
         }
     }
-    return is_blocked_in_tree(true, 0, origin, direction, start);
+    return is_blocked_in_tree(true, 0, origin, to_light.xyz, to_light.w, start);
 }
 
 // 1 if the sun can be seen from the place that was hit, otherwise 0. Follows a second ray
 // from there to the sun.
-fn traced_sunlight(hit: Hit, weights: vec3f, to_light: vec3f) -> f32 {
-    if dot(smooth_normal(hit, weights), to_light) <= 0.0 {
+fn traced_sunlight(hit: Hit, weights: vec3f, to_light: vec4f) -> f32 {
+    if dot(smooth_normal(hit, weights), to_light.xyz) <= 0.0 {
         return 0.0; // Faces away from the sun, so the object itself is in the way.
     }
     // The mesh is made of flat triangles, but is lit as if it was round. Where the sun only
@@ -303,13 +305,14 @@ fn is_blocked_in_tree(
     root: u32,
     origin: vec3f,
     direction: vec3f,
+    reach: f32,
     start: u32,
 ) -> bool {
     let inverse = invert(direction);
     var index = root;
     loop {
         var next = nodes[index].count_and_next >> 3;
-        if distance_to_box(index, origin, inverse) < NOTHING {
+        if distance_to_box(index, origin, inverse) < reach {
             let first = nodes[index].first;
             let count = item_count(index);
             if count == 0 {
@@ -317,12 +320,12 @@ fn is_blocked_in_tree(
             }
             for (var i = first; i < first + count; i++) {
                 if grass {
-                    if cross_blade(i, origin, direction).distance < NOTHING
+                    if cross_blade(i, origin, direction).distance < reach
                         && !(start != ON_SOLID && is_on_blade(i, origin, start == ON_SIMPLE_BLADE))
                     {
                         return true;
                     }
-                } else if distance_to_triangle(i, origin, direction) < NOTHING {
+                } else if distance_to_triangle(i, origin, direction) < reach {
                     return true;
                 }
             }

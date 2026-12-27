@@ -42,8 +42,8 @@ fn light_spot(spot: Spot, material: Material, texels: Texels, sunlight: f32) -> 
     let n = detailed_normal(spot, texels.normal, material.normal_scale);
     let v = normalize(frame.camera_position.xyz - spot.position);
 
-    let direct = reflect_light(surface, n, v, frame.to_light.xyz) * frame.light_color.rgb
-        * sunlight;
+    let light = light_at(spot.position);
+    let direct = reflect_light(surface, n, v, light.direction) * light.color * sunlight;
 
     // A mirror-like surface shows what lies in the reflected direction. Without
     // this part metals would be almost black, as they have no diffuse color.

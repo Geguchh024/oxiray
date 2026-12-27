@@ -38,6 +38,7 @@ impl Ground {
             bind_group_layouts: &[Some(frame_layout), Some(sunlight_layout)],
             vertex_buffers: &[],
             primitive,
+            blend: None,
         };
         Self {
             pipeline: pipeline.create(device, format),

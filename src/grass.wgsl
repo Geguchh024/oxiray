@@ -109,5 +109,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     } else {
         light = sunlight(in.world_position);
     }
-    return vec4f(light_blade(spot, light), 1.0);
+    return vec4f(to_screen(light_blade(spot, light)), 1.0);
 }

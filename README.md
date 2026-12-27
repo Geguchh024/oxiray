@@ -1,10 +1,13 @@
 # Oxiray
 
 A small 3D engine in Rust and WebGPU, with its own ray tracer. It shows a textured, lit 3D
-model on a lawn of 100,000 blades of grass that sway in the wind. The same Rust code runs as
-a desktop program and in the browser (WebGPU only, there is no WebGL fallback).
+model on a lawn of 100,000 blades of grass that sway in the wind, or an island at night, lit by
+a campfire that you can move around. The same Rust code runs as a desktop program and in the
+browser (WebGPU only, there is no WebGL fallback).
 
 - **Drag** with the left mouse button to rotate, **scroll** to zoom.
+- Choose **Island at night** in the **Scene** menu, then drag the **campfire** with the mouse.
+  All shadows are ray traced, so they follow it right away.
 - The **Debug** overlay shows how fast it runs (explained below). Drag it by its title,
   or click the small arrow to fold it.
 
@@ -82,6 +85,8 @@ Some tests run on the real GPU, so they need one.
 | GPU overlay | How long the GPU worked on the overlay itself |
 | Blades drawn | How many blades were left after culling and thinning out. All of them in the ray traced view |
 
+The **Scene** menu switches between the lawn in the sun and the island at night.
+
 The **View** menu decides what you see:
 
 - **Normal**: the scene, drawn triangle by triangle.
@@ -94,7 +99,8 @@ The **View** menu decides what you see:
 
 The **Shadows** menu is for the normal view:
 
-- **Shadow map**: fast, with soft edges, but thin shadows get blurred or lost.
+- **Shadow map**: fast, with soft edges, but thin shadows get blurred or lost. Not possible on
+  the island.
 - **Rays, half resolution**: one ray for every 2x2 pixels finds out whether the sun can be seen
   from there. The rays of several frames are averaged, which makes the shadows sharp where they
   touch what casts them, and softer farther away. While you turn the camera they get a little
@@ -206,6 +212,23 @@ In the **ray traced** view, `ray_tracer.rs` replaces steps 3 to 5:
 - Compute shaders can't write to the window. So the colors go into an image, which
   `show_image.wgsl` copies to the window.
 
+### The island at night
+
+The island goes through the same passes as the lawn, always with shadows from rays. What differs:
+
+- Nothing is loaded from a file. `shapes.rs` makes the triangles of the palms and the campfire.
+  The shape of the island and the sea is a formula, which `island.rs` and `island.wgsl` share.
+- `campfire.rs` finds out whether the mouse is on the fire: it sends a ray from the camera
+  through the mouse. While you drag, the fire goes where that ray reaches the ground, but never
+  into the sea.
+- When the fire moves, `renderer.rs` only sends a few new matrices and the new place of the
+  light. The trees of boxes stay the same.
+- `light_at` in `frame.wgsl` tells every shader where the light is and how strong. For the sun,
+  that is the same everywhere. The light of the fire gets weaker with the distance.
+- The shadow rays go to a random spot in a glowing ball in the flames, and stop there: what is
+  behind the fire can't cast a shadow.
+- The sky is drawn after everything else, only where nothing hides it. The flames come last.
+
 ### Choices that aren't obvious
 
 - **Colors.** Light is calculated in linear numbers, but screens expect sRGB. The scene
@@ -304,6 +327,21 @@ In the **ray traced** view, `ray_tracer.rs` replaces steps 3 to 5:
   order of the boxes doesn't matter. Then it needs no list at all: each box knows which one comes
   after it (`Node::next` in `bvh.rs`). On a Radeon 780M that made the ray pass 30 to 40%
   faster, with exactly the same shadows.
+- **No shadow map for the fire.** A shadow map is a picture of the scene as the light sees it.
+  The sun shines from one side, so one picture is enough. A fire shines in all directions, so it
+  would need six of them. Rays don't care: they just start in another direction.
+- **More rays for the fire.** The light is larger and closer than the sun, so the soft edges of
+  its shadows are wide, and need more rays to look smooth. The average counts up to 20 of them.
+  While you move the fire it is only 3, or the old shadows would leave a trail. So there is a
+  little noise until you stop.
+- **Only the brightness flickers.** If the light itself jumped around, all shadows would have to
+  start again in every frame.
+- **Flames without triangles.** Fire is glowing gas. So the shader walks through it in 28 steps
+  and adds up the glow, which comes from noise that moves upwards (`flame.wgsl`). It stops at the
+  depth that the prepass has found. That is why the logs in front hide the flames correctly.
+- **Bright colors at night.** Close to the fire, the light is much brighter than a screen can
+  show. `to_screen` in `frame.wgsl` squeezes it, so bright places don't just turn into flat
+  yellow.
 - **Fading detail.** Detail smaller than a pixel flickers. So the soil fades it to its
   average, and distant blades are lit more like one surface.
 
@@ -345,6 +383,18 @@ every distance. Full resolution just makes it at the start, and is slightly too 
 - **Half resolution** looks almost the same as full resolution, for about half the time in the
   ray pass. It has a quarter of the rays, so moving shadows are a little noisier.
 
+The **island at night** is always drawn with rays. These are the times for the view at the start,
+with the desktop version:
+
+| GPU | Shadows | Prepass | Rays | Scene | Total |
+|---|---|---|---|---|---|
+| Radeon 780M | Rays, half resolution | 0.5 | 2.7 | 5.6 | **8.8** |
+| | Rays, full resolution | 0.5 | 6.6 | 5.6 | **12.7** |
+| RTX 5060 Laptop | Rays, half resolution | 0.1 | 1.1 | 1.1 | **2.3** |
+
+Close to the grass, with the flames right in front of the camera, the Radeon needs about 15 ms at
+half resolution.
+
 ## Files
 
 | File | Job |
@@ -366,11 +416,14 @@ every distance. Full resolution just makes it at the start, and is slightly too 
 | `src/grass.rs`, `grass.wgsl` | The blades, and how the normal view draws them |
 | `src/grass_culling.rs`, `grass_culling.wgsl` | Finds the blades in view, and simplifies distant ones |
 | `src/ground.rs`, `ground.wgsl` | The soil |
+| `src/island.rs`, `island_ground.wgsl`, `sky.wgsl`, `fire.wgsl` | The island: what stands on it, and how the normal view draws the ground, the sea, the sky and the fire |
+| `src/shapes.rs` | Makes the palms and the campfire out of triangles |
+| `src/campfire.rs` | Where the campfire is, its light, and dragging it |
 | `src/shadow.rs`, `shadow.wgsl` | Draws the shadow map |
 | `src/prepass.rs`, `surface.wgsl` | Finds the depth, direction, movement and kind of surface in each pixel |
 | `src/debug_view.rs`, `debug_view.wgsl` | Shows what the prepass has found |
 | `src/pipeline.rs` | Settings shared by everything in the scene |
-| `src/blade.wgsl`, `frame.wgsl`, `lighting.wgsl`, `noise.wgsl`, `pbr.wgsl`, `soil.wgsl` | Shader code used by several shaders |
+| `src/blade.wgsl`, `flame.wgsl`, `frame.wgsl`, `island.wgsl`, `lighting.wgsl`, `night_sky.wgsl`, `noise.wgsl`, `pbr.wgsl`, `soil.wgsl` | Shader code used by several shaders |
 | `src/gpu_timer.rs` | Measures the GPU |
 | `src/readback.rs` | Brings results from the GPU to the CPU without waiting |
 | `src/ui.rs` | Debug overlay |
@@ -384,9 +437,14 @@ the direction, `src/grass_tree.rs` needs the new one too, for the tests and for 
 ## Known limits
 
 - No transparency, animation or skinning yet.
-- Shadows only block the sun. The light from the sky doesn't know about them, so shadows on
-  metal are faint: except for highlights, metal mostly shows its surroundings.
+- Shadows only block the sun or the campfire. The light from the sky doesn't know about them, so
+  shadows on metal are faint: except for highlights, metal mostly shows its surroundings.
 - With the shadow map, shadows of details smaller than about 3 mm get lost.
+- On the island, the sea only mirrors the sky and the light of the fire, not the palms or the
+  flames. The moon is just a picture and casts no shadows.
+- The flames don't bend around anything, so they can reach into the leaves of a palm. The grass
+  doesn't burn either.
+- Leaves are lit from one side only. No light shines through them.
 - The shadow map assumes flat ground at height 0, and that the camera circles the middle of
   the lawn. A larger model would need a larger `MIDDLE` in `src/frame.wgsl`.
 - In the ray traced view, distant grass is not simplified.

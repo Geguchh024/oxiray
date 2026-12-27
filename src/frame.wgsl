@@ -27,6 +27,11 @@ struct Frame {
     ray_spacing: u32,
     // Goes up by 1 with each frame. For changing the random numbers.
     number: u32,
+    // At night, a campfire replaces the sun. xyz is the middle of its light, and w the radius of
+    // the glowing ball that the light comes from. w is 0 if there is no fire.
+    fire: vec4f,
+    // The same for the previous frame.
+    previous_fire: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -119,6 +124,35 @@ fn compare_with_shadow_map(world_position: vec3f, offset: vec3f) -> f32 {
         }
     }
     return light / 9.0;
+}
+
+// The light that shines directly on a place, if nothing is in the way.
+struct Light {
+    // Where it comes from. Has length 1.
+    direction: vec3f,
+    // How far away that is, in meters. The sun counts as infinitely far.
+    distance: f32,
+    color: vec3f,
+}
+
+fn light_at(position: vec3f) -> Light {
+    if frame.fire.w == 0.0 {
+        return Light(frame.to_light.xyz, 1e30, frame.light_color.rgb);
+    }
+    let way = frame.fire.xyz - position;
+    let distance = max(length(way), 1e-4);
+    // Twice as far away, the same light spreads over 4 times the area. The small number keeps it
+    // from getting infinitely bright.
+    return Light(way / distance, distance, frame.light_color.rgb / (distance * distance + 0.02));
+}
+
+// The last step for every color. Close to the fire, everything is far brighter than a screen can
+// show. This squeezes it into 0 to 1 at night, so that bright places keep some color.
+fn to_screen(color: vec3f) -> vec3f {
+    if frame.fire.w == 0.0 {
+        return color;
+    }
+    return 1.0 - exp(-color);
 }
 
 // Light from everywhere else, simplified to a sky above and a ground below.

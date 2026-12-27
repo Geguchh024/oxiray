@@ -16,6 +16,10 @@
 
 // How many rays count at most. More would be smoother, but shadows that move would leave a trail.
 const MAX_WEIGHT = 8.0;
+// The same for the light of the campfire. Its shadows have wide soft edges, which need more rays.
+const MAX_WEIGHT_FIRE = 20.0;
+// And while it is moving, because then all shadows move.
+const MAX_WEIGHT_MOVING = 3.0;
 // How much the rays of the neighbors count, compared to one from the pixel itself. Not much, or
 // everything would get blurry.
 const NEIGHBOR_WEIGHT = 0.05;
@@ -48,8 +52,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if weight > 0.0 {
         light = (old.light * old.weight + fresh.light * fresh.weight) / weight;
     }
-    let packed = pack_average(light, min(weight, MAX_WEIGHT));
+    let packed = pack_average(light, min(weight, max_weight()));
     textureStore(average_image, id.xy, vec4f(packed, depth, 0.0, 0.0));
+}
+
+fn max_weight() -> f32 {
+    if frame.fire.w == 0.0 {
+        return MAX_WEIGHT;
+    }
+    let moving = any(frame.fire.xyz != frame.previous_fire.xyz);
+    return select(MAX_WEIGHT_FIRE, MAX_WEIGHT_MOVING, moving);
 }
 
 // Some light on a surface, and how many rays it is based on.

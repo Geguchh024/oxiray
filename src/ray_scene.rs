@@ -28,6 +28,9 @@ struct GpuScene {
     shapes: wgpu::BindGroup,
     /// The boxes once more, for changing those around the grass.
     grass_boxes: wgpu::BindGroup,
+    /// Where all copies of the meshes are, for moving some of them.
+    instances: wgpu::Buffer,
+    instance_count: usize,
 }
 
 impl RayScene {
@@ -66,7 +69,23 @@ impl RayScene {
         self.model = scene.upload(device).map(|buffers| GpuScene {
             shapes: bind_scene(device, &self.layout, &buffers, &self.grass),
             grass_boxes: self.grass.create_boxes_group(device, &buffers[0]),
+            instances: buffers[2].clone(),
+            instance_count: scene.instances.len(),
         });
+    }
+
+    /// Moves the last `count` copies of the model's meshes to another place.
+    pub fn move_last(&self, queue: &wgpu::Queue, count: usize, to_world: Mat4) {
+        let Some(model) = &self.model else { return };
+        for i in model.instance_count - count..model.instance_count {
+            // Only the first two fields of `Instance` change.
+            let offset = i * size_of::<Instance>();
+            queue.write_buffer(
+                &model.instances,
+                offset as wgpu::BufferAddress,
+                bytemuck::bytes_of(&[to_world, to_world.inverse()]),
+            );
+        }
     }
 
     /// Whether there is a model. Without one, no rays can be traced.
@@ -198,8 +217,10 @@ impl Scene {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
-                // COPY_SRC is for the test.
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                // COPY_DST is for `move_last`, and COPY_SRC for the test.
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             })
         });
         Some(buffers)
@@ -308,6 +329,9 @@ pub mod tests {
         pub normal: Vec3,
         /// 1 if the sun can be seen from there, otherwise 0.
         pub sunlight: f32,
+        /// Whether what the ray has hit is in the way of a light right behind it, but not in the
+        /// way of one right in front of it.
+        pub stops_at_light: bool,
     }
 
     /// A tiny blade where no ray of the other tests goes, because there must be one.
@@ -367,7 +391,7 @@ pub mod tests {
         });
         let constants = format!(
             "const GROUND_SIZE = {ground_size:?};
-            const TO_SUN = normalize(vec3f({:?}, {:?}, {:?}));",
+            const TO_SUN = vec4f(normalize(vec3f({:?}, {:?}, {:?})), NOTHING);",
             TO_SUN.x, TO_SUN.y, TO_SUN.z
         );
         let shader = concat!(
@@ -379,20 +403,28 @@ pub mod tests {
                 let ray = &rays[id.x];
                 var hit = trace_solid(ray.origin.xyz, ray.direction.xyz, GROUND_SIZE);
                 trace_grass(ray.origin.xyz, ray.direction.xyz, &hit);
+                let start = ray.origin.xyz;
+                let way = ray.direction.xyz;
+                ray.origin.x = 1.0;
+                if hit.distance < NOTHING && hit.instance != GROUND {
+                    let behind = is_blocked(start, vec4f(way, hit.distance * 1.001), ON_SOLID);
+                    let before = is_blocked(start, vec4f(way, hit.distance * 0.999), ON_SOLID);
+                    ray.origin.x = select(0.0, 1.0, behind && !before);
+                }
                 if hit.instance == GRASS {
-                    let place = ray.origin.xyz + ray.direction.xyz * hit.distance;
+                    let place = start + way * hit.distance;
                     let blocked = is_blocked(place, TO_SUN, ON_BLADE);
                     ray.origin.w = hit.distance;
                     ray.direction.w = select(1.0, 0.0, blocked);
                     return;
                 }
                 if hit.instance == GROUND && hit.distance < NOTHING {
-                    let place = ray.origin.xyz + ray.direction.xyz * hit.distance;
+                    let place = start + way * hit.distance;
                     ray.origin.w = hit.distance;
                     ray.direction = vec4f(0.0, 1.0, 0.0, traced_sunlight_on_ground(place, TO_SUN));
                     return;
                 }
-                let weights = corner_weights(hit, ray.origin.xyz, ray.direction.xyz);
+                let weights = corner_weights(hit, start, way);
                 let sunlight = traced_sunlight(hit, weights, TO_SUN);
                 ray.origin.w = hit.distance;
                 ray.direction = vec4f(flat_normal(hit), sunlight);
@@ -444,6 +476,7 @@ pub mod tests {
                 distance: origin.w,
                 normal: direction.truncate(),
                 sunlight: direction.w,
+                stops_at_light: origin.x == 1.0,
             })
             .collect();
         let bent_blades: Vec<[Vec4; 4]> =
@@ -565,7 +598,9 @@ pub mod tests {
         let found = trace_with_grass(&model, &tree, TIME, LAWN_SIZE, &rays).found;
 
         let (mut on_grass, mut on_bottle, mut on_ground, mut different) = (0, 0, 0, 0);
+        let mut wrong_reach = 0;
         for (&(origin, direction), found) in rays.iter().zip(found) {
+            wrong_reach += usize::from(!found.stops_at_light);
             let to_grass = tree
                 .blades
                 .iter()
@@ -596,6 +631,7 @@ pub mod tests {
         // The GPU rounds a little differently. That matters if a ray only just touches an
         // edge.
         assert!(different <= 12, "{different}");
+        assert!(wrong_reach <= 12, "{wrong_reach}");
     }
 
     /// Everything can cast a shadow on everything here. The CPU looks for something between each

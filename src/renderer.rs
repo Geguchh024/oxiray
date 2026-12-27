@@ -5,11 +5,13 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     camera::OrbitCamera,
+    campfire::Campfire,
     debug_view::DebugView,
     gpu::{Frame, Gpu},
     gpu_timer::{GpuTimer, Pass},
     grass::{BLADE_COUNT, Grass, scatter_blades},
     ground::Ground,
+    island::{self, Island},
     model::{Material, MaterialFactors, Mesh, Model, TextureKind, Vertex},
     pipeline::{DEPTH_FORMAT, SAMPLES, ScenePipeline},
     prepass::Prepass,
@@ -40,6 +42,30 @@ const LIGHT_COLOR: Vec3 = Vec3::new(3.0, 2.9, 2.7);
 /// Light from the surroundings: bluish from above, brownish from below.
 const SKY_COLOR: Vec3 = Vec3::new(0.45, 0.55, 0.7);
 const GROUND_COLOR: Vec3 = Vec3::new(0.12, 0.1, 0.08);
+/// The same at night, when only the moon and the stars shine.
+const NIGHT_SKY_COLOR: Vec3 = Vec3::new(0.022, 0.034, 0.066);
+const NIGHT_GROUND_COLOR: Vec3 = Vec3::new(0.012, 0.012, 0.014);
+
+/// The place to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scene {
+    /// A model on a lawn, in the sun.
+    Lawn,
+    /// An island at night, lit by a campfire.
+    Island,
+}
+
+impl Scene {
+    pub const ALL: [Scene; 2] = [Scene::Lawn, Scene::Island];
+
+    /// For the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            Scene::Lawn => "Lawn in the sun",
+            Scene::Island => "Island at night",
+        }
+    }
+}
 
 /// What to show on the screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,8 +130,30 @@ impl Shadows {
 /// What the user can choose.
 #[derive(Clone, Copy)]
 pub struct Settings {
+    pub scene: Scene,
     pub view: View,
     pub shadows: Shadows,
+}
+
+impl Settings {
+    /// What there is to choose from in this scene. The shadow map only works for the sun, whose
+    /// rays are all parallel. Those of a campfire go in all directions.
+    pub fn possible_shadows(&self) -> &'static [Shadows] {
+        match self.scene {
+            Scene::Lawn => &Shadows::ALL,
+            Scene::Island => &[Shadows::HalfRays, Shadows::FullRays],
+        }
+    }
+
+    /// The choice of the user, or the first one if that isn't possible here.
+    pub fn used_shadows(&self) -> Shadows {
+        let possible = self.possible_shadows();
+        if possible.contains(&self.shadows) {
+            self.shadows
+        } else {
+            possible[0]
+        }
+    }
 }
 
 /// Data shared by everything in a frame. Must match `Frame` in frame.wgsl, where the
@@ -130,6 +178,8 @@ pub struct FrameUniform {
     /// Counts the frames. WGSL rounds the size of a struct with a matrix up to a multiple of 16,
     /// so after adding something here, fill it up.
     pub number: u32,
+    pub fire: Vec4,
+    pub previous_fire: Vec4,
 }
 
 /// Data for one copy of a mesh. Drawing 100,000 copies takes one draw call with
@@ -167,6 +217,7 @@ pub const MESH_BUFFERS: [Option<wgpu::VertexBufferLayout>; 2] = [
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     frame_buffer: wgpu::Buffer,
+    frame_layout: wgpu::BindGroupLayout,
     frame_bind_group: wgpu::BindGroup,
     /// What the scene is drawn to, before it is averaged into the final image.
     color: wgpu::Texture,
@@ -181,7 +232,12 @@ pub struct Renderer {
     /// is multiplied by unchanged; the flat normal points straight out.
     white: wgpu::Texture,
     flat_normal: wgpu::Texture,
+    /// What is shown right now.
+    scene: Scene,
     ground: Ground,
+    island: Island,
+    /// Only shown on the island.
+    pub campfire: Campfire,
     grass: Grass,
     prepass: Prepass,
     debug_view: DebugView,
@@ -190,8 +246,8 @@ pub struct Renderer {
     sun_rays: SunRays,
     /// What the last frame showed.
     view: View,
-    /// `view_projection` and `time` of the last frame, if it had shadows from rays.
-    previous: Option<(Mat4, f32)>,
+    /// `view_projection`, `time` and `fire` of the last frame, if it had shadows from rays.
+    previous: Option<(Mat4, f32, Vec4)>,
     /// How many frames there have been.
     frame_number: u32,
     /// Empty until a model has been loaded.
@@ -261,6 +317,7 @@ impl Renderer {
                 ],
             ),
             frame_buffer,
+            frame_layout: frame_layout.clone(),
             frame_bind_group,
             // Replaced by ones of the right size when the first frame is drawn.
             color: create_target(device, (1, 1), format),
@@ -277,6 +334,9 @@ impl Renderer {
                 TextureKind::Normal,
             ),
             ground: Ground::new(device, format, &frame_layout, sun_rays.layout(), &prepass),
+            scene: Scene::Lawn,
+            island: Island::new(device, format, &frame_layout, sun_rays.layout(), &prepass),
+            campfire: Campfire::new(),
             grass: Grass::new(
                 device,
                 format,
@@ -296,6 +356,28 @@ impl Renderer {
             frame_number: 0,
             shadow_map,
             meshes: Vec::new(),
+        }
+    }
+
+    pub fn scene(&self) -> Scene {
+        self.scene
+    }
+
+    /// Switches to another scene. `model` is what stands there. Without it, the scene stays empty
+    /// until `set_model` is called. Takes a moment, because the grass needs a new tree.
+    pub fn set_scene(&mut self, gpu: &Gpu, scene: Scene, model: Option<&Model>) {
+        let blades = match scene {
+            Scene::Lawn => scatter_blades(BLADE_COUNT),
+            Scene::Island => island::blades(),
+        };
+        self.scene = scene;
+        self.grass
+            .set_blades(&gpu.device, &self.frame_layout, &blades);
+        self.ray_scene = RayScene::new(&gpu.device, &self.frame_layout, &blades);
+        self.meshes.clear();
+        self.previous = None;
+        if let Some(model) = model {
+            self.set_model(gpu, model);
         }
     }
 
@@ -380,32 +462,62 @@ impl Renderer {
         settings: Settings,
     ) {
         let view = settings.view;
+        let night = self.scene == Scene::Island;
+        if night {
+            let to_world = Mat4::from_translation(self.campfire.position());
+            let start = self.meshes.len().saturating_sub(island::FIRE_MESHES);
+            for mesh in &self.meshes[start..] {
+                gpu.queue
+                    .write_buffer(&mesh.instances, 0, bytemuck::bytes_of(&to_world));
+            }
+            self.ray_scene
+                .move_last(&gpu.queue, island::FIRE_MESHES, to_world);
+        }
         // Until the model is loaded, rays have nothing to hit.
         let ray_spacing = if self.ray_scene.is_ready() {
-            settings.shadows.ray_spacing()
+            settings.used_shadows().ray_spacing()
         } else {
             0
         };
         let (width, height) = frame.size();
         let view_projection = camera.view_projection(width as f32 / height as f32);
         // Without a previous frame, the matrix is 0, and the shaders ignore old shadows.
-        let (previous_view_projection, previous_time) =
-            self.previous.take().unwrap_or((Mat4::ZERO, time));
+        let fire = if night {
+            self.campfire.light()
+        } else {
+            Vec4::ZERO
+        };
+        let (previous_view_projection, previous_time, previous_fire) =
+            self.previous.take().unwrap_or((Mat4::ZERO, time, fire));
+        // At night, "the direction to the light" is only used for the shadow map, which isn't drawn,
+        // and for the size of shadows on the ground.
+        let (to_light, light_color, sky_color, ground_color) = if night {
+            (
+                Vec3::Y,
+                Campfire::light_color(time),
+                NIGHT_SKY_COLOR,
+                NIGHT_GROUND_COLOR,
+            )
+        } else {
+            (TO_LIGHT.normalize(), LIGHT_COLOR, SKY_COLOR, GROUND_COLOR)
+        };
         self.frame_number = self.frame_number.wrapping_add(1);
         let uniform = FrameUniform {
             view_projection,
             inverse_view_projection: view_projection.inverse(),
             camera_position: camera.position().extend(1.0),
-            to_light: TO_LIGHT.normalize().extend(SUN_RADIUS),
-            light_color: LIGHT_COLOR.extend(0.0),
-            sky_color: SKY_COLOR.extend(0.0),
-            ground_color: GROUND_COLOR.extend(0.0),
-            sun_projection: shadow::sun_projection(TO_LIGHT.normalize(), self.model_height),
+            to_light: to_light.extend(SUN_RADIUS),
+            light_color: light_color.extend(0.0),
+            sky_color: sky_color.extend(0.0),
+            ground_color: ground_color.extend(0.0),
+            sun_projection: shadow::sun_projection(to_light, self.model_height),
             previous_view_projection,
             time,
             previous_time,
             ray_spacing,
             number: self.frame_number,
+            fire,
+            previous_fire,
         };
         gpu.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -430,7 +542,7 @@ impl Renderer {
                         ray_spacing,
                         timer.map(|timer| timer.measure_compute(Pass::Rays)),
                     );
-                    self.previous = Some((view_projection, time));
+                    self.previous = Some((view_projection, time, fire));
                 } else {
                     self.draw_shadow_map(&mut encoder, timer);
                 }
@@ -546,7 +658,10 @@ impl Renderer {
             }
             self.grass.draw(&mut pass);
             // Last, because most of it is hidden, and hidden pixels cost little.
-            self.ground.draw(&mut pass);
+            match self.scene {
+                Scene::Lawn => self.ground.draw(&mut pass),
+                Scene::Island => self.island.draw(&mut pass),
+            }
         } // Dropping the pass ends it, which `encoder.finish()` requires.
     }
 
@@ -570,15 +685,22 @@ impl Renderer {
             mesh.draw(&mut pass);
         }
         self.grass.draw_prepass(&mut pass);
-        self.ground.draw_prepass(&mut pass);
+        match self.scene {
+            Scene::Lawn => self.ground.draw_prepass(&mut pass),
+            Scene::Island => self.island.draw_prepass(&mut pass),
+        }
     }
 
     /// How many blades of grass were drawn a few frames ago, if known.
     pub fn visible_blades(&self) -> Option<u32> {
         if self.view == View::RayTraced {
-            return Some(BLADE_COUNT as u32); // Any ray can hit any of them.
+            return Some(self.grass.blade_count as u32); // Any ray can hit any of them.
         }
         self.grass.visible_count
+    }
+
+    pub fn blade_count(&self) -> usize {
+        self.grass.blade_count
     }
 }
 
@@ -611,7 +733,8 @@ impl GpuMesh {
             instances: buffer(
                 "instances",
                 bytemuck::cast_slice(&instances),
-                wgpu::BufferUsages::VERTEX,
+                // COPY_DST because the campfire can be moved.
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             ),
             instance_count: instances.len() as u32,
             material,
@@ -747,6 +870,7 @@ fn create_pipeline(gpu: &Gpu, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgp
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
+        blend: None,
     };
     pipeline.create(&gpu.device, gpu.scene_format())
 }

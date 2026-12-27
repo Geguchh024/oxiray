@@ -16,6 +16,9 @@ pub struct ScenePipeline<'a> {
     pub bind_group_layouts: &'a [Option<&'a wgpu::BindGroupLayout>],
     pub vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     pub primitive: wgpu::PrimitiveState,
+    /// How to mix the color with what is already there. `None` replaces it. With `Some`, things
+    /// don't hide what is drawn after them.
+    pub blend: Option<wgpu::BlendState>,
 }
 
 impl ScenePipeline<'_> {
@@ -49,12 +52,15 @@ impl ScenePipeline<'_> {
                 compilation_options: Default::default(),
                 // Must be the format of the texture we draw to, or wgpu rejects
                 // the draw call.
-                targets: &[Some(format.into())],
+                targets: &[Some(wgpu::ColorTargetState {
+                    blend: self.blend,
+                    ..format.into()
+                })],
             }),
             primitive: self.primitive,
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
+                depth_write_enabled: Some(self.blend.is_none()),
                 // Keep the pixel with the greatest depth value: the nearest
                 // one, because depth is reversed.
                 depth_compare: Some(wgpu::CompareFunction::Greater),

@@ -8,8 +8,7 @@ use winit::{dpi::PhysicalPosition, event::WindowEvent, window::Window};
 use crate::{
     gpu::{Frame, Gpu},
     gpu_timer::{GpuTimer, PASSES, Pass},
-    grass::BLADE_COUNT,
-    renderer::{Settings, Shadows, View},
+    renderer::{Scene, Settings, Shadows, View},
 };
 
 pub struct Ui {
@@ -46,6 +45,7 @@ impl Ui {
             timer: FrameTimer::new(Instant::now()),
             gpu_times: std::array::from_fn(|_| "...".into()),
             settings: Settings {
+                scene: Scene::Lawn,
                 view: View::Scene,
                 shadows: Shadows::Map,
             },
@@ -71,14 +71,15 @@ impl Ui {
     }
 
     /// Draws on top of what is already in `frame`. Call this once per frame, as it
-    /// also counts the frames.
+    /// also counts the frames. `blades` says how many blades of grass were drawn, and how many there
+    /// are.
     pub fn render(
         &mut self,
         gpu: &Gpu,
         frame: &Frame,
         window: &Window,
         mut gpu_timer: Option<&mut GpuTimer>,
-        visible_blades: Option<u32>,
+        blades: (Option<u32>, usize),
     ) {
         if self.timer.tick(Instant::now()) {
             match &mut gpu_timer {
@@ -96,7 +97,7 @@ impl Ui {
         // again every time, and egui turns it into triangles.
         let input = self.state.take_egui_input(window);
         let context = self.state.egui_ctx().clone();
-        let mut output = context.run_ui(input, |ui| self.overlay(ui.ctx(), gpu, visible_blades));
+        let mut output = context.run_ui(input, |ui| self.overlay(ui.ctx(), gpu, blades));
         // For example, a different mouse cursor.
         self.state
             .handle_platform_output(window, output.platform_output);
@@ -157,7 +158,12 @@ impl Ui {
     }
 
     /// What the overlay shows.
-    fn overlay(&mut self, context: &egui::Context, gpu: &Gpu, visible_blades: Option<u32>) {
+    fn overlay(
+        &mut self,
+        context: &egui::Context,
+        gpu: &Gpu,
+        (visible_blades, all_blades): (Option<u32>, usize),
+    ) {
         let frame_time = self.timer.average.as_secs_f64();
         egui::Window::new("Debug")
             .default_pos([12.0, 12.0])
@@ -187,12 +193,25 @@ impl Ui {
                     row(
                         "Blades drawn",
                         visible_blades
-                            .map_or("...".into(), |count| format!("{count} of {BLADE_COUNT}")),
+                            .map_or("...".into(), |count| format!("{count} of {all_blades}")),
                     );
                     row("GPU", gpu.name.clone());
                     row("Backend", gpu.backend.to_string());
                 });
-                let Settings { view, shadows } = &mut self.settings;
+                let possible_shadows = self.settings.possible_shadows();
+                let mut used_shadows = self.settings.used_shadows();
+                let Settings {
+                    scene,
+                    view,
+                    shadows,
+                } = &mut self.settings;
+                egui::ComboBox::from_label("Scene")
+                    .selected_text(scene.name())
+                    .show_ui(ui, |ui| {
+                        for choice in Scene::ALL {
+                            ui.selectable_value(scene, choice, choice.name());
+                        }
+                    });
                 egui::ComboBox::from_label("View")
                     .selected_text(view.name())
                     .show_ui(ui, |ui| {
@@ -203,13 +222,22 @@ impl Ui {
                 // The other views don't use this.
                 ui.add_enabled_ui(*view == View::Scene, |ui| {
                     egui::ComboBox::from_label("Shadows")
-                        .selected_text(shadows.name())
+                        .selected_text(used_shadows.name())
                         .show_ui(ui, |ui| {
-                            for choice in Shadows::ALL {
-                                ui.selectable_value(shadows, choice, choice.name());
+                            for &choice in possible_shadows {
+                                let name = choice.name();
+                                if ui
+                                    .selectable_value(&mut used_shadows, choice, name)
+                                    .clicked()
+                                {
+                                    *shadows = choice;
+                                }
                             }
                         });
                 });
+                if *scene == Scene::Island {
+                    ui.label("Drag the fire with the mouse!");
+                }
             });
     }
 }

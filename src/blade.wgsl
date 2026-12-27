@@ -113,12 +113,13 @@ fn light_blade(spot: BladeSpot, sunlight: f32) -> vec3f {
     // Less light from the sky gets down to the roots. Shadows only know the sun.
     let open = mix(0.25, 1.0, spot.along);
 
-    let l = frame.to_light.xyz;
+    let light = light_at(spot.position);
+    let l = light.direction;
     let surface = make_surface(spot.color, 0.0, 0.5);
     let reflected = reflect_light(surface, n, v, l);
     // Blades are thin: sun on the other side shines through, softly spread out.
     let through = spot.color * THROUGH * saturate(-dot(n, l)) / PI;
-    let direct = (reflected + through) * frame.light_color.rgb * sunlight;
+    let direct = (reflected + through) * light.color * sunlight;
 
     let mirrored = reflect_ambient(surface.f0, surface.roughness, saturate(dot(n, v)));
     let ambient = ambient_light(n) * surface.diffuse * (1.0 - mirrored)
